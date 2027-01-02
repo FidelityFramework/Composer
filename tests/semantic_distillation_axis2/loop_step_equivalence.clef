@@ -1,0 +1,39 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.decreases.loop.smaller@0041
+module Fixture
+
+let inlineCase (n: int) : int =
+    require (0 <= n && n <= 1024)
+    let mutable i = 0
+    while i < n do
+        decreases (n - i)
+        i <- i + 1
+    i
+
+let commuted (n: int) : int =
+    require (0 <= n && n <= 1024)
+    let mutable i = 0
+    while i < n do
+        decreases (n - i)
+        i <- 1 + i
+    i
+
+let subtracted (n: int) : int =
+    require (0 <= n && n <= 1024)
+    let mutable i = 0
+    while i < n do
+        decreases (n - i)
+        i <- i - (-1)
+    i
+
+// Extracted
+let next (i: int) : int = i + 1
+
+let helperCase (n: int) : int =
+    require (0 <= n && n <= 1024)
+    let mutable i = 0
+    while i < n do
+        decreases (n - i)
+        i <- next i
+    i
+
+let main () : int = 0

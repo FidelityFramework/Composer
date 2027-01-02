@@ -1,0 +1,20 @@
+/// @spec-test: rule.require.premise@0038
+module Fixture
+
+let need (ok: bool) : int =
+    require (ok)
+    1
+
+let inlineCase (x: int) (y: int) : int =
+    require (x < y)
+    need (x < y)
+
+// Extracted
+let lt (x: int) (y: int) : bool =
+    x < y
+
+let helperCase (x: int) (y: int) : int =
+    require (x < y)
+    need (lt x y)
+
+let main () : int = 0

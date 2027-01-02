@@ -7,6 +7,10 @@ $ErrorActionPreference = 'Stop'
 if (-not (Test-Path $ClefExe)) {
     throw "Clef compiler not found at $ClefExe"
 }
+if (-not (Test-Path $FarscapeJsirFidproj)) {
+    $legacyFarscape = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'Farscape\clef\Farscape.Jsir.fidproj'
+    if (Test-Path $legacyFarscape) { $FarscapeJsirFidproj = $legacyFarscape }
+}
 
 $passed = 0
 $failed = 0

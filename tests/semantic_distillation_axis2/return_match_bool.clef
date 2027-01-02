@@ -1,0 +1,22 @@
+/// @spec-test: rule.require.premise@0038, rule.ensure.obligation@0038
+module Fixture
+
+let inlineCase (b: bool) (p: bool) (q: bool) : bool =
+    require (b && p)
+    ensure fun r -> r
+    match b with
+    | true -> p
+    | false -> q
+
+// Extracted
+let extract (b: bool) (p: bool) (q: bool) : bool =
+    match b with
+    | true -> p
+    | false -> q
+
+let helperCase (b: bool) (p: bool) (q: bool) : bool =
+    require (b && p)
+    ensure fun r -> r
+    extract b p q
+
+let main () : int = 0

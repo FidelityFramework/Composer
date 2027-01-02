@@ -1,0 +1,15 @@
+/// @spec-test: rule.require.obligation@0038, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let bump (i: int) : int =
+    let next = i + 1
+    next
+
+let need (x: int) (y: int) : int =
+    require (x - y = 1)
+    x
+
+let bad (i: int) : int =
+    need (bump i) i
+
+let main () : int = 0

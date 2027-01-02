@@ -1,0 +1,23 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039
+module Fixture
+
+let inlineCase (x: int) : int =
+    require (x = 1)
+    let low = x >>> 0
+    let high = x >>> 63
+    prove (low = 1 && high = 0)
+    0
+
+// Extracted
+let shift (v: int) (s: int) : int =
+    require (0 <= s && s < 64)
+    v >>> s
+
+let helperCase (x: int) : int =
+    require (x = 1)
+    let low = shift x 0
+    let high = shift x 63
+    prove (low = 1 && high = 0)
+    0
+
+let main () : int = 0

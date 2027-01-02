@@ -1,0 +1,16 @@
+/// @spec-test: rule.saturation.identity@0239, rule.index.required@0062
+module Fixture
+
+let inlineCase (a: int array) (i: int) (k: int) : int =
+    require (a.Length >= 16 && 0 <= i && i < 4 && 0 <= k && k < 4)
+    a.[i * 5 + k]
+
+// Extracted
+let literal Stride = 5
+let width () : int = Stride
+
+let helperCase (a: int array) (i: int) (k: int) : int =
+    require (a.Length >= 16 && 0 <= i && i < 4 && 0 <= k && k < 4)
+    a.[i * width () + k]
+
+let main () : int = 0

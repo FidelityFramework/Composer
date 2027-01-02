@@ -1,0 +1,12 @@
+/// @spec-test: rule.shift.left-value@0050, rule.width-inference.no-silent-overflow@0234, rule.require.obligation@0038
+module Fixture
+
+let needZero (v: int) : int =
+    require (v = 0)
+    v
+
+let test (x: int) (s: int) : int =
+    require (x = 4611686018427387904 && s = 2)
+    needZero (x <<< s)
+
+let main () : int = 0

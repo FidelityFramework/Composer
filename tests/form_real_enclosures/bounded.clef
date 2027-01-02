@@ -1,0 +1,19 @@
+/// @spec-test: rule.require.premise@0038, rule.arithmetic.real-rounded@0047, rule.real-selection.coverage-required@0171
+module Fixture
+
+// Both direct uses of scale have the same finite, exactly representable argument.
+let scale (x: float) : float = x * 1.75
+
+let first (x: float) : float =
+    require (0.75 = x)
+    scale x
+
+let second (y: float) : float =
+    require (y = 0.75)
+    scale y
+
+let offset (x: float) : float =
+    require (x = 2.25)
+    x - 0.125
+
+let main () : int = 0

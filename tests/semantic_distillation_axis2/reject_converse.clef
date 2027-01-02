@@ -1,0 +1,15 @@
+/// @spec-test: rule.ensure.obligation@0038, rule.index.required@0062, rule.ensure.premise@0038
+module Fixture
+
+let inlineCase (a: int array) (i: int) : int =
+    if i >= 0 && not (a.Length < i) then a.[i] else 0
+
+// Extracted
+let cmpLe (x: int) (y: int) : bool =
+    ensure fun r -> not r || x <= y
+    x < y
+
+let helperCase (a: int array) (i: int) : int =
+    if i >= 0 && not (cmpLe a.Length i) then a.[i] else 0
+
+let main () : int = 0

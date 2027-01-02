@@ -1,0 +1,8 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+let bad (a: int array) (i: int) (skip: bool) : int =
+    let valid = if skip then true else i >= 0 && i < a.Length
+    if valid then a.[i] else 0
+
+let main () : int = 0

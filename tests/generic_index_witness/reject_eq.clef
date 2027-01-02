@@ -1,0 +1,8 @@
+/// @spec-test: rule.index.required@0062, rule.require.premise@0038, rule.saturation.identity@0239, rule.constraint.equality.met@0113
+module GenericBounds
+
+let same<'T when 'T : equality> (a: 'T array) (x: 'T) : bool =
+    require (a.Length > 0)
+    a.[1] = x
+
+let main () : int = 0

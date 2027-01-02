@@ -1,0 +1,15 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039, rule.require.premise@0038, rule.ensure.obligation@0038
+module Fixture
+
+let inlineCase (x: int) (b: bool) : bool =
+    ensure fun r -> r = (x > 0)
+    if b then x > 0 else 0 < x
+
+// Extracted
+let other (x: int) : bool = not (x <= 0)
+
+let helperCase (x: int) (b: bool) : bool =
+    ensure fun r -> r = (x > 0)
+    if b then x > 0 else other x
+
+let main () : int = 0

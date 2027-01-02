@@ -1,0 +1,19 @@
+/// @spec-test: rule.prove.obligation@0039, rule.ensure.obligation@0038
+module Fixture
+
+let inlineCase () : int =
+    let value = 16
+    prove (value = 16)
+    0
+
+// Extracted
+let width () : int =
+    ensure fun r -> r = 16
+    16
+
+let helperCase () : int =
+    let value = width ()
+    prove (value = 16)
+    0
+
+let main () : int = 0

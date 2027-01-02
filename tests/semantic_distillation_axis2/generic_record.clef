@@ -1,0 +1,21 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+type Box<'T> = { Item: 'T }
+
+let inlineCase (r: Box<int>) : int =
+    require (r.Item > 0)
+    let value = r.Item
+    prove (value > 0)
+    0
+
+// Extracted
+let unwrap<'T> (r: Box<'T>) : 'T = r.Item
+
+let helperCase (r: Box<int>) : int =
+    require (r.Item > 0)
+    let value = unwrap r
+    prove (value > 0)
+    0
+
+let main () : int = 0

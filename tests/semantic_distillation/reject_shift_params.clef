@@ -1,0 +1,9 @@
+/// @spec-test: rule.prove.obligation@0039, rule.shift.left-value@0050, rule.width-inference.no-silent-overflow@0234
+module Fixture
+
+let test (x: int) (s: int) : int =
+    require (x = 4611686018427387904 && s = 2)
+    prove ((x <<< s) = 0)
+    0
+
+let main () : int = 0

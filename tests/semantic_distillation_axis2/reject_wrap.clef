@@ -1,0 +1,17 @@
+/// @spec-test: rule.require.premise@0038, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let need (x: int) (y: int) : int =
+    require (x - y = 1)
+    x
+
+let inlineCase (x: int) : int =
+    need (x + 1) x
+
+// Extracted
+let bump (x: int) : int = x + 1
+
+let helperCase (x: int) : int =
+    need (bump x) x
+
+let main () : int = 0

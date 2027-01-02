@@ -1,0 +1,31 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.invariant.while.obligation-step@0041
+module Fixture
+
+let inlineCase (n: int) : int =
+    require (0 <= n && n <= 1024)
+    let mutable i = 0
+    while i + 4 <= n do
+        invariant (0 <= i && i <= n)
+        i <- i + 4
+    i
+
+let reversedCase (n: int) : int =
+    require (0 <= n && n <= 1024)
+    let mutable i = 0
+    while n >= 4 + i do
+        invariant (0 <= i && i <= n)
+        i <- i + 4
+    i
+
+// Extracted
+let fits (i: int) (n: int) : bool = n >= 4 + i
+
+let helperCase (n: int) : int =
+    require (0 <= n && n <= 1024)
+    let mutable i = 0
+    while fits i n do
+        invariant (0 <= i && i <= n)
+        i <- i + 4
+    i
+
+let main () : int = 0

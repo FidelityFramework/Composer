@@ -1,0 +1,14 @@
+/// @spec-test: rule.index.required@0062, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+let valid (a: int array) (i: int) : bool = i >= 0 && i < a.Length
+let mutable cursor = 0
+let invalidate () : unit = cursor <- -1
+
+let bad (a: int array) : int =
+    if valid a cursor then
+        invalidate ()
+        a.[cursor]
+    else 0
+
+let main () : int = 0

@@ -1,0 +1,13 @@
+/// @spec-test: rule.index.required@0062, rule.ensure.obligation@0038, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+let bad (a: int array) (n: int) : int =
+    require (0 < n && n <= a.Length)
+    require (for k in 0 .. n - 1 -> a.[k] > 0)
+    ensure fun r -> r > 0
+    let mutable used = n
+    used <- used - 1
+    a.[used] <- 0
+    a.[used]
+
+let main () : int = 0

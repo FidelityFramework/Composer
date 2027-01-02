@@ -1,0 +1,18 @@
+/// @spec-test: rule.require.premise@0038, rule.index.required@0062
+module Fixture
+
+let inlineCase (a: int array) (row: int) (col: int) (stride: int) : int =
+    require (0 <= row && row < 3 && 0 < stride && stride <= 32 && 0 <= col && col < stride)
+    require (4 * stride <= a.Length)
+    a.[(row + 1) * stride + col]
+
+// Extracted
+let extract (row: int) (col: int) (stride: int) : int =
+    (row + 1) * stride + col
+
+let helperCase (a: int array) (row: int) (col: int) (stride: int) : int =
+    require (0 <= row && row < 3 && 0 < stride && stride <= 32 && 0 <= col && col < stride)
+    require (4 * stride <= a.Length)
+    a.[extract row col stride]
+
+let main () : int = 0

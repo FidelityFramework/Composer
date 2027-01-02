@@ -1,0 +1,105 @@
+module AffineReplay
+
+open PHG.PhgTypes
+open PHG.PhgForm
+open PHG.PhgFswStores
+open Clef.Compiler.Service.Baker.FormBuilder
+open Clef.Compiler.Service.Verification.Contracts.FormKernelDriver
+open PHG.PhgSoaLayout
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
+
+/// A missing lane must not cancel a duplicate one, even beyond one word.
+/// @spec-test: rule.saturation.unbounded@0239, rule.index.required@0062
+let lanes (ast: AstSoA) : bool =
+    let mutable spine = phgInternValue ast.Values SD_TERM 1 5 0
+    let mutable i = 0
+    while i < 71 do
+        decreases (71 - i)
+        let address = pkIndexOffset ast.Values 7 3 i
+        spine <- phgInternValue ast.Values SD_TERM 1 address spine
+        i <- i + 1
+    let baseRow = phgInternValue ast.Values SD_VALUE 0 0 spine
+    let gap = phgInternValue ast.Values SD_TERM 1 (pkIndexOffset ast.Values 7 3 72) spine
+    let repeated = phgInternValue ast.Values SD_TERM 2 (pkIndexOffset ast.Values 7 3 71) spine
+    let good = sdReduction ast baseRow 3 5
+    let bad = sdReduction ast (phgInternValue ast.Values SD_VALUE 0 0 gap) 3 5
+    let duplicate = sdReduction ast (phgInternValue ast.Values SD_VALUE 0 0 repeated) 3 5
+    good.Receiver = 7 && good.Width = 71 && bad.Width = 0 && duplicate.Width = 0 &&
+    (sdReduction ast baseRow 4 5).Width = 0 && (sdReduction ast baseRow 3 6).Width = 0
+
+/// Replay the builder's integer marks with identical operands and domain.
+/// @spec-test: rule.power.integer-exponent-value@0098, rule.saturation.identity@0239
+let frozenOperators () : bool =
+    let f = formSoaCreate 8
+    if f.Counts.Length <> FC_COUNTS_LEN || f.TargetInfo.Length <> FT_TARGET_LEN ||
+       f.FrontChecksMask.Length <> 1 || f.FreezeDigest.Length <> FREEZE_DIGEST_WORDS then false
+    else
+        let p = formAppendNode f FCON_QVAR 0 0 0 0 0 (-1)
+        let name = formAppendNode f FCON_TNAME 0 0 p 0 0 (-1)
+        let two = formInternConst f FCONST_INT 2 0 0
+        let literalRow = formAppendNode f FCON_TCONST 0 0 two 0 0 (-1)
+        let first = formAppendKid f name 0
+        let last = formAppendKid f literalRow 1
+        if first < 0 || last <= first then false
+        else
+            let add = formKernelBinop (int TokenKind.Plus) false false
+            let power = formKernelBinop (int TokenKind.Pow) false false
+            let sumRow = formAppendNode f FCON_TPRIM_AS 0 0 (add + 1) first 2 (-1)
+            let powRow = formAppendNode f FCON_TPRIM_AS 0 0 (power + 1) first 2 (-1)
+            if sumRow <= 0 || powRow <= sumRow then false
+            else
+                formFreeze f
+                let pm = formPreMonoCompute f
+                let input : FkArenaCount = { Scale = 1; Offset = 0; Maximum = 100 }
+                let sum = fkArenaCount f pm sumRow p input
+                let square = fkArenaCount f pm powRow p input
+                sum.Scale = 1 && sum.Offset = 2 && sum.Maximum = 102 &&
+                square.Maximum < 0 && power <> add && formKernelBinop (-1) false false <> add
+
+/// Replay the carrier limit, a different binder and a changed multiplier.
+/// @spec-test: rule.arena.alloc-capacity-required@0223, rule.saturation.dependencies@0239
+let arenaArithmetic () : bool =
+    let f = formSoaCreate 8
+    if f.Counts.Length <> FC_COUNTS_LEN then false
+    else
+        let p = formAppendNode f FCON_QVAR 0 0 0 0 0 (-1)
+        let name = formAppendNode f FCON_TNAME 0 0 p 0 0 (-1)
+        let two = formInternConst f FCONST_INT 2 0 0
+        let literalRow = formAppendNode f FCON_TCONST 0 0 two 0 0 (-1)
+        let first = formAppendKid f name 0
+        let last = formAppendKid f literalRow 1
+        if first < 0 || last <= first then false
+        else
+            let product = formAppendNode f FCON_TPRIM_AS 0 0 107 first 2 (-1)
+            let pm = formPreMonoCompute f
+            if product <= 0 || two <= 0 || two > f.ConstTbl.Val0.Length then false
+            else
+                let input : FkArenaCount = { Scale = 1; Offset = 0; Maximum = 100 }
+                let limit : FkArenaCount = { Scale = 1; Offset = 0; Maximum = 1152921504606846975 }
+                let good = fkArenaCount f pm product p input
+                let overflow = fkArenaCount f pm product p limit
+                let other = fkArenaCount f pm product name input
+                f.ConstTbl.Val0.[two - 1] <- -1
+                let changed = fkArenaCount f pm product p input
+                good.Maximum = 200 && good.Scale = 2 && good.Offset = 0 &&
+                overflow.Maximum < 0 && other.Maximum < 0 && changed.Maximum < 0
+
+/// Export must preserve cancellation and invalidate a partial row on unsupported input.
+/// @spec-test: rule.saturation.equivalence@0239, rule.saturation.projection@0239
+let roundTrip (ast: AstSoA) (row: int) (equivalent: int) (guard: int) : bool =
+    let terms = pkNewLinear ()
+    let state : int array = Array.zeroCreate 4
+    state.[0] <- 1
+    sdExportRow ast row 1 terms state
+    let first = state.[0] = 1 && state.[2] = 2
+    sdExportRow ast equivalent (-1) terms state
+    let mutable i = 0
+    let mutable zero = state.[0] = 1 && state.[1] = 0
+    while i < state.[2] && zero do
+        decreases (state.[2] - i)
+        zero <- i < terms.Coeffs.Length && terms.Coeffs.[i] = 0
+        i <- i + 1
+    sdExportRow ast guard 1 terms state
+    first && zero && state.[0] = 0 && lanes ast && arenaArithmetic () && frozenOperators ()

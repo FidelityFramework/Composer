@@ -1,0 +1,21 @@
+/// @spec-test: rule.slice.required@0067, rule.saturation.identity@0239, rule.require.premise@0038
+module Symbolic
+
+let window (a: int array) (lo: int) (hi: int) : int =
+    if lo >= 3 && hi <= 1 then a.[lo..hi].Length else 0
+
+let required (a: int array) (lo: int) (hi: int) : int =
+    require (lo >= 3 && hi <= 1)
+    a.[lo..hi].Length
+
+let mixed (a: int array) (hi: int) : int =
+    require (hi <= 1)
+    a.[3..hi].Length
+
+let aliases (a: int array) (lo: int) (hi: int) : int =
+    require (3 <= lo && 1 >= hi)
+    let first = lo
+    let last = hi
+    a.[first..last].Length
+
+let main () : int = 0

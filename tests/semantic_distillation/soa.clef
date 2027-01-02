@@ -1,0 +1,13 @@
+/// @spec-test: rule.index.required@0062, rule.view.disjoint.supplied@0154
+module Columns
+
+type Table : struct(alignment = CacheLine) = {
+    A: View<int>
+    B: View<int>
+} invariant (A.Length = B.Length && View.disjoint A B)
+
+let size (t: Table) : int = t.A.Length
+let index (t: Table) (i: int) : int =
+    if i >= 0 && i < size t then t.A.[i] else 0
+
+let main () : int = 0

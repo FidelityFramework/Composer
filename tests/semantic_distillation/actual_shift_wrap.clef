@@ -1,0 +1,12 @@
+/// @spec-test: rule.require.obligation@0038, rule.division.required@0044, rule.remainder.integer-value@0044, rule.shift.required@0050
+module Fixture
+
+let need (x: int) : int =
+    require (x >= 0)
+    x
+
+let bad (i: int) : int =
+    require (i >= 0)
+    need (i <<< 1)
+
+let main () : int = 0

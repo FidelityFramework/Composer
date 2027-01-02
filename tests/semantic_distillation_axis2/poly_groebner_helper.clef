@@ -1,0 +1,19 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039
+module Fixture
+
+let inlineCase (x: int) (y: int) (z: int) : int =
+    require (0 <= x && x <= 10 && 0 <= y && y <= 10 && 0 <= z && z <= 10)
+    require (x * y = z)
+    prove (x * y * x = z * x)
+    0
+
+// Extracted
+let product (x: int) (y: int) : int = y * x
+
+let helperCase (x: int) (y: int) (z: int) : int =
+    require (0 <= x && x <= 10 && 0 <= y && y <= 10 && 0 <= z && z <= 10)
+    require (product x y = z)
+    prove (x * y * x = z * x)
+    0
+
+let main () : int = 0

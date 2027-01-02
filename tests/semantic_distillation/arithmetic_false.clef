@@ -1,0 +1,9 @@
+/// @spec-test: rule.arithmetic.integer-exact@0044, rule.saturation.unbounded@0239, rule.prove.obligation@0039
+module Fixture
+
+let identity (x: int) : int =
+    prove (
+        x + 0 = x + 1)
+    x
+
+let main () : int = 0

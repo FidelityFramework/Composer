@@ -1,0 +1,8 @@
+/// @spec-test: rule.index.required@0062, rule.require.premise@0038, rule.saturation.identity@0239, rule.constraint.comparison.met@0113
+module GenericBounds
+
+let ordered<'T when 'T : comparison> (a: 'T array) : bool =
+    require (a.Length > 1)
+    a.[0] <= a.[2]
+
+let main () : int = 0

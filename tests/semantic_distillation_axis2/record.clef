@@ -1,0 +1,25 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+type Cell = { F: int }
+
+let inlineCase (x: int) : int =
+    require (x > 0)
+    let value =
+        let r = { F = x }
+        r.F
+    prove (value > 0)
+    0
+
+// Extracted
+let extract (x: int) : int =
+    let r = { F = x }
+    r.F
+
+let helperCase (x: int) : int =
+    require (x > 0)
+    let value = extract x
+    prove (value > 0)
+    0
+
+let main () : int = 0

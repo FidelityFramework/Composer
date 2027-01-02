@@ -1,0 +1,11 @@
+/// @spec-test: rule.basis-frame.metric-required@0174, rule.saturation.evidence@0239
+module Fixture
+
+algebra PGA =
+    basis x, y, z (+)
+    basis w (0)
+algebra SpaceTime =
+    basis time (+)
+    basis a, b, c (-)
+
+let main () : int = 0

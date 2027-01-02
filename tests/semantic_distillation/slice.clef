@@ -1,0 +1,7 @@
+/// @spec-test: rule.slice.required@0067
+module Slice
+
+let window (a: int array) (lo: int) (hi: int) : int =
+    if 0 <= lo && lo <= hi && hi < a.Length then a.[lo..hi].Length else 0
+
+let main () : int = 0

@@ -5,10 +5,11 @@
 #      arithmetic, signed/unsigned div/rem, pure & short-circuit &&/||, loops, records, DUs, options.
 #   2. Concurrent multi-process `clef.exe compile` safety (4 parallel compiles, zero temp-file collisions).
 
+param([string]$ClefExe = (Join-Path $PSScriptRoot '../.artifacts/clef.exe'))
+
 $ErrorActionPreference = 'Stop'
 
 $ComposerRoot = Split-Path -Parent $PSScriptRoot
-$ClefExe = Join-Path $ComposerRoot '.artifacts\clef.exe'
 if (-not (Test-Path $ClefExe)) { throw "Missing compiler binary: $ClefExe" }
 
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("clef_diff_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))

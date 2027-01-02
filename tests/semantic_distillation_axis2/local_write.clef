@@ -1,0 +1,27 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038, rule.ensure.obligation@0038, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+let inlineCase (x: int) : int =
+    require (0 <= x && x < 100)
+    let value =
+        let mutable y = x
+        y <- y + 1
+        y
+    prove (value = x + 1)
+    0
+
+// Extracted
+let extract (x: int) : int =
+    require (0 <= x && x < 100)
+    ensure fun r -> r = x + 1
+    let mutable y = x
+    y <- y + 1
+    y
+
+let helperCase (x: int) : int =
+    require (0 <= x && x < 100)
+    let value = extract x
+    prove (value = x + 1)
+    0
+
+let main () : int = 0

@@ -1,0 +1,17 @@
+/// @spec-test: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040, rule.prove.obligation@0039, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let inlineCase () : int =
+    prove (1 >= 0)
+    prove (-1 >= 0)
+    0
+
+// Extracted
+require nonnegative (n: int) = n >= 0
+
+let helperCase () : int =
+    prove (nonnegative 1)
+    prove (nonnegative (-1))
+    0
+
+let main () : int = 0

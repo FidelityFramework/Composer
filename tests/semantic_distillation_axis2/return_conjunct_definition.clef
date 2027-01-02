@@ -1,0 +1,17 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039, rule.require.premise@0038, rule.ensure.obligation@0038
+module Fixture
+
+let inlineCase (x: int) : bool =
+    require (x >= 0)
+    ensure fun r -> (x >= 0) && (r = (x > 0))
+    x > 0
+
+// Extracted
+let positive (n: int) : bool = n > 0
+
+let helperCase (x: int) : bool =
+    require (x >= 0)
+    ensure fun r -> (positive x = r) && (0 <= x)
+    x > 0
+
+let main () : int = 0

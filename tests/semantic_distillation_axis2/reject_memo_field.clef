@@ -1,0 +1,23 @@
+/// @spec-test: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040, rule.prove.obligation@0039, rule.arithmetic.integer-exact@0044
+module Fixture
+
+type Cell = { mutable V: int }
+
+let inlineCase () : int =
+    let r = { V = 1 }
+    prove (r.V >= 0)
+    r.V <- -1
+    prove (r.V >= 0)
+    0
+
+// Extracted
+require nonnegative (n: int) = n >= 0
+
+let helperCase () : int =
+    let r = { V = 1 }
+    prove (nonnegative r.V)
+    r.V <- -1
+    prove (nonnegative r.V)
+    0
+
+let main () : int = 0

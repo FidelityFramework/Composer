@@ -1,0 +1,13 @@
+/// @spec-test: rule.contract.pure@0031
+module Fixture
+
+[<FidelityExtern("c", "getchar", Ret = Sint32)>]
+val readChar () : int
+
+let ready () : bool = readChar () >= 0
+
+let bad () : int =
+    require (ready ())
+    0
+
+let main () : int = 0

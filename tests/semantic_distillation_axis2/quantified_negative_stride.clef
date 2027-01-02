@@ -1,0 +1,19 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039, rule.require.premise@0038, rule.ensure.obligation@0038, rule.index.required@0062
+module Fixture
+
+let inlineCase (a: int array) : int =
+    require (a.Length = 9)
+    require (for i in 8 .. -3 .. 0 -> a.[i] >= 0)
+    prove (a.[2] >= 0)
+    0
+
+// Extracted
+let step () : int = -3
+
+let helperCase (a: int array) : int =
+    require (a.Length = 9)
+    require (for i in 8 .. step () .. 0 -> a.[i] >= 0)
+    prove (a.[2] >= 0)
+    0
+
+let main () : int = 0

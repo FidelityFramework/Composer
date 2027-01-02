@@ -1,0 +1,22 @@
+/// @spec-test: rule.shortcut.and@0030, rule.shortcut.or@0030, rule.division.required@0044
+module Fixture
+
+let isPowerOfTwoAlign (n: int) : bool =
+    n > 0 && ((n &&& (n - 1)) = 0)
+
+let strideAdmissible (stride: int) (align: int) (regionOffset: int) (regionLength: int) : bool =
+    isPowerOfTwoAlign align
+    && stride >= align
+    && (stride &&& (align - 1)) = 0
+    && regionOffset >= 0
+    && (regionOffset &&& (align - 1)) = 0
+    && regionLength >= 0
+    && regionLength % stride = 0
+
+let invalidAlign (n: int) : bool =
+    n <= 0 || (n &&& (n - 1)) <> 0
+
+let aligned (n: int) (length: int) : bool =
+    invalidAlign n || length % n = 0
+
+let main () : int = 0

@@ -1,0 +1,190 @@
+/// @spec-test: rule.saturation.unbounded@0239, rule.saturation.evidence@0239, rule.premise.only-what-holds@0033
+module Caps
+
+open Clef.Arena.SyntaxKinds
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgCertEmitted
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
+open Clef.Compiler.Service.Verification.ProofKernel.CutSat
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
+open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
+
+// Exercise the real sizing path at both the retired and representational boundaries.
+let sizes () : bool =
+    pkAuditEqualityWords 1048576 1 = 8388615 &&
+    pkAuditEqualityWords 2 4194305 = 12582935 &&
+    pkAuditCycleWords 2796203 = 8388610 &&
+    pkAuditCycleWords ((PHG_INDEX_MAX - 1) / 3) = PHG_INDEX_MAX &&
+    pkAuditCycleWords PK_I64_MAX < 0 &&
+    pkAuditEqualityWords PK_I64_MAX 1 < 0 &&
+    pkAuditEqualityWords 1 PK_I64_MAX < 0
+
+let witnesses () : bool =
+    let rel = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    rel.LiveCerts.Enabled.[0] <- 0
+    rel.AuditScratch.Buf <- certBufCreate 1 1 1 1
+    egReset rel
+    let a = egInternRaw rel (int EgNodeKind.Var) 11 0 (-1) (-1) (-1) (-1) (-1)
+    let b = egInternRaw rel (int EgNodeKind.Var) 22 0 (-1) (-1) (-1) (-1) (-1)
+    let eq : int array = [ a; b; 1 ]
+    let forged = pkAuditCongruenceWitness rel a b eq 1
+    egUnionCoreWithReason rel a b 1
+    let valid = pkAuditCongruenceWitness rel a b eq 1
+    rel.Edge.Lhs.[0] <- 11
+    rel.Edge.Rhs.[0] <- 22
+    rel.Edge.Tag.[0] <- 1
+    rel.Edge.Delta.[0] <- -1
+    rel.Edge.Lhs.[1] <- 22
+    rel.Edge.Rhs.[1] <- 11
+    rel.Edge.Tag.[1] <- 1
+    rel.Edge.Delta.[1] <- 0
+    let cycle : int array = [ 0; 1 ]
+    let negative = pkAuditNegCycleWitness rel 2 cycle 2
+    rel.Edge.Delta.[1] <- 1
+    let zero = pkAuditNegCycleWitness rel 2 cycle 2
+    relEnvStoreRelease rel
+    not forged && valid && negative && not zero
+
+// Both the ninth coefficient and the 65th input are essential to the proof.
+let wide (sc: PkAuditScratch) : bool =
+    let rows : int array = Array.zeroCreate (65 * 9 + 1)
+    let rhs : int array = Array.zeroCreate 66
+    rows.[1 + 8] <- 2
+    rows.[1 + 64 * 9 + 8] <- -2
+    rhs.[1] <- 1
+    rhs.[65] <- -1
+    let ledger = sc.Ledger
+    ledger.Enabled.[0] <- 1
+    let ok = pkLiaCheckUnsatAuditedLive 0 1 1 123 sc ledger rows 1 rhs 1 65 9 sc.LiaFmScratch 0 0 sc.AuditOut2
+    let idx = ledger.LastState.[LCL_LAST_CERT]
+    if not ok || idx < 0 || ledger.LastState.[LCL_LAST_FAM] <> CFAM_LINEAR_CUT then false
+    else
+        let dag = sc.LiaDag
+        let steps = dag.Hdr.[PDAG_MIN_STEP_CNT]
+        let replay = pkAuditVerifyCuttingPlaneChain sc rows 1 rhs 1 65 9 dag.MinOp dag.MinA dag.MinB dag.MinM1 dag.MinM2 steps
+        rows.[1 + 64 * 9 + 8] <- 0
+        rows.[1 + 64 * 9 + 7] <- -2
+        let invalid = pkAuditVerifyCuttingPlaneChain sc rows 1 rhs 1 65 9 dag.MinOp dag.MinA dag.MinB dag.MinM1 dag.MinM2 steps
+        replay && not invalid && not (pkLiaCheckUnsatAudited sc rows 1 rhs 1 65 9 sc.LiaFmScratch 0 0 sc.AuditOut2)
+
+// Eliminate x first (9 * 8 pairs vs 17 * 5 for y). Only the final pair
+// of x + y and -x + y bounds gives y <= 0, contradicting y >= 1.
+let intermediate (sc: PkAuditScratch) : bool =
+    let rows : int array = Array.zeroCreate (22 * 8)
+    let rhs : int array = Array.create 22 2
+    let mutable i = 0
+    while i < 22 do
+        decreases (22 - i)
+        if i < 17 then
+            rows.[i * 8] <- if i < 9 then 1 else -1
+            rows.[i * 8 + 1] <- 1
+        else
+            rows.[i * 8 + 1] <- -1
+            rhs.[i] <- -1
+        i <- i + 1
+    rhs.[8] <- 0
+    rhs.[16] <- 0
+    let unsat = pkAuditLiaUnsatCertificate sc rows 0 rhs 0 22 2
+    rhs.[16] <- 2
+    unsat && not (pkAuditLiaUnsatCertificate sc rows 0 rhs 0 22 2)
+
+// All 72 normalized (y,z) directions are distinct. The zero assignment
+// satisfies the system, so elimination must finish without a contradiction.
+let distinct (sc: PkAuditScratch) : bool =
+    let rows : int array = Array.zeroCreate (27 * 8)
+    let rhs : int array = Array.zeroCreate 27
+    let mutable i = 0
+    while i < 27 do
+        decreases (27 - i)
+        let at = i * 8
+        if i < 17 then
+            rows.[at] <- if i < 9 then 1 else -1
+            rows.[at + 1] <- if i < 9 then i * 8 + 1 else i - 8
+            rows.[at + 2] <- 1
+        elif i < 22 then rows.[at + 1] <- -1
+        else rows.[at + 2] <- -1
+        i <- i + 1
+    not (pkAuditLiaUnsatCertificate sc rows 0 rhs 0 27 3) &&
+    (sc.FmCurRhs.Length >= 82 || sc.FmNxtRhs.Length >= 82)
+
+let sparse (sc: PkAuditScratch) : bool =
+    let rows : int array = Array.zeroCreate (65 * 65)
+    let rhs : int array = Array.zeroCreate 65
+    let mults : int array = Array.zeroCreate 65
+    rows.[64] <- 1
+    rows.[64 * 65 + 64] <- -1
+    rhs.[64] <- -1
+    mults.[0] <- 1
+    mults.[64] <- 1
+    let unsat = pkAuditFarkasOrCutWitness sc rows 0 65 rhs 0 mults 65 65
+    mults.[64] <- 0
+    unsat && not (pkAuditFarkasOrCutWitness sc rows 0 65 rhs 0 mults 65 65)
+
+// A 256-variable implication chain ending in a conflicting unit gives
+// 257 hints for each learned clause and the final empty clause.
+let propagation (sc: PkAuditScratch) : bool =
+    let cdcl = pkCdclStoreCreate ()
+    let orig : int array = Array.zeroCreate 513
+    let lits : int array = Array.zeroCreate 2
+    let mutable ok = pkCdclInit cdcl 2049
+    let mutable i = 0
+    while i < 513 && ok do
+        decreases (513 - i)
+        if i = 0 then lits.[0] <- 0
+        elif i < 256 then
+            lits.[0] <- i * 2 - 1
+            lits.[1] <- i * 2
+        elif i = 256 then lits.[0] <- 511
+        else lits.[0] <- 512
+        if i <= 256 then orig.[i] <- 1
+        let len = if i > 0 && i < 256 then 2 else 1
+        ok <- pkCdclAddClauseCodes cdcl lits len (i > 256) 0 = i
+        i <- i + 1
+    let valid = ok && pkAuditCdclRup sc cdcl orig
+    let start = if ok && cdcl.ClStart.Length > 256 then cdcl.ClStart.[256] else -1
+    if start >= 0 && start < cdcl.Lits.Length then cdcl.Lits.[start] <- 510
+    let invalid = ok && pkAuditCdclRup sc cdcl orig
+    pkCdclStoreRelease cdcl
+    start >= 0 && valid && not invalid
+
+// Every row has the same last column. Only the ninth is the duplicate.
+let cutRows () : bool =
+    let cs = pkCutSatStoreCreate ()
+    let ids : int array = Array.zeroCreate 2
+    let coeff : int array = Array.zeroCreate 2
+    ids.[1] <- 9
+    coeff.[0] <- 1
+    coeff.[1] <- 1
+    let mutable ok = pkCutSatInit cs 10
+    let mutable i = 0
+    while i < 9 && ok do
+        ids.[0] <- i
+        ok <- pkCutSatAddLe cs ids coeff 2 5 1
+        i <- i + 1
+    let tight = ok && pkCutSatAddLe cs ids coeff 2 2 1 &&
+                cs.Hdr.[PK_CS_HDR_NLE] = 9 && cs.Rhs.Length > 8 &&
+                cs.Rhs.[0] = 5 && cs.Rhs.[8] = 2
+    let excluded = tight && pkCutSatAddNeq cs ids coeff 2 2 1
+    coeff.[0] <- -1
+    coeff.[1] <- -1
+    let core : int array = Array.zeroCreate 1
+    let contradiction = excluded && pkCutSatAddLe cs ids coeff 2 (-2) 1 &&
+                        pkCutSatSolveUnsat cs 10 core = 1
+    pkCutSatStoreRelease cs
+    contradiction
+
+let runCases () : int =
+    let sc = pkAuditScratchCreate ()
+    if not (sizes ()) then 1
+    elif not (witnesses ()) then 2
+    elif not (intermediate sc) then 3
+    elif not (wide sc) then 4
+    elif not (sparse sc) then 5
+    elif not (propagation sc) then 6
+    elif not (distinct sc) then 7
+    elif not (cutRows ()) then 8
+    else 0

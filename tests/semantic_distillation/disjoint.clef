@@ -1,0 +1,12 @@
+/// @spec-test: rule.index.required@0062, rule.mutable-storage.reads-same-value@0040, rule.view.disjoint.supplied@0154
+module Fixture
+
+let read (a: View<int>) (b: View<int>) (n: int) : int =
+    require (View.disjoint a b && a.Length > 0 && b.Length > 0 && n > 0)
+    if 0 <= a.[0] && a.[0] < n then
+        b.[0] <- -1
+        prove (0 <= a.[0] && a.[0] < n)
+        a.[0]
+    else 0
+
+let main () : int = 0

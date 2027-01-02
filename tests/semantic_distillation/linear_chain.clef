@@ -1,0 +1,34 @@
+/// @spec-test: rule.saturation.unbounded@0239, rule.saturation.identity@0239, rule.prove.obligation@0039
+module Fixture
+
+let id0 (x: int) : int = x
+let id1 (x: int) : int = id0 x
+let id2 (x: int) : int = id1 x
+let id3 (x: int) : int = id2 x
+let id4 (x: int) : int = id3 x
+let id5 (x: int) : int = id4 x
+let id6 (x: int) : int = id5 x
+let id7 (x: int) : int = id6 x
+let id8 (x: int) : int = id7 x
+let id9 (x: int) : int = id8 x
+let id10 (x: int) : int = id9 x
+let id11 (x: int) : int = id10 x
+let id12 (x: int) : int = id11 x
+let id13 (x: int) : int = id12 x
+let id14 (x: int) : int = id13 x
+let id15 (x: int) : int = id14 x
+let id16 (x: int) : int = id15 x
+let id17 (x: int) : int = id16 x
+let id18 (x: int) : int = id17 x
+let id19 (x: int) : int = id18 x
+let id20 (x: int) : int = id19 x
+let id21 (x: int) : int = id20 x
+let id22 (x: int) : int = id21 x
+let id23 (x: int) : int = id22 x
+let id24 (x: int) : int = id23 x
+
+let same (x: int) : int =
+    prove (id24 x = x)
+    x
+
+let main () : int = 0

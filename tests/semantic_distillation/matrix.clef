@@ -1,0 +1,54 @@
+/// @spec-test: rule.index.required@0062, rule.arithmetic.integer-exact@0044, rule.ensure.obligation@0038
+module Matrix
+
+let linear0 (a: int) (b: int) (n: int) : int =
+    require (0 <= a && a <= 100 && 0 <= b && b <= 100 && 0 <= n && n <= 200)
+    require (a + b <= n)
+    ensure fun r -> r <= n
+    a + b
+
+let linear1 (a: int) (b: int) (n: int) : int =
+    require (0 <= a && a <= 100 && 0 <= b && b <= 100 && 0 <= n && n <= 200)
+    require (b + a <= n)
+    ensure fun r -> r <= n
+    a + b
+
+let linear2 (a: int) (b: int) (n: int) : int =
+    require (0 <= a && a <= 100 && 0 <= b && b <= 100 && 0 <= n && n <= 200)
+    require (a <= n - b)
+    ensure fun r -> r <= n
+    a + b
+
+let linear3 (a: int) (b: int) (n: int) : int =
+    require (0 <= a && a <= 100 && 0 <= b && b <= 100 && 0 <= n && n <= 200)
+    require (n - b >= a)
+    ensure fun r -> r <= n
+    a + b
+
+let linear4 (a: int) (b: int) (n: int) : int =
+    require (0 <= a && a <= 100 && 0 <= b && b <= 100 && 0 <= n && n <= 200)
+    require (a + b < n + 1)
+    ensure fun r -> r <= n
+    a + b
+
+let guard0 (i: int) (n: int) : bool = if i < 0 then false elif i < n then true else false
+let read0 (a: int array) (i: int) : int =
+    if guard0 i a.Length then a.[i] else 0
+
+let guard1 (i: int) (n: int) : bool = if i < 0 then false else (if i < n then true else false)
+let read1 (a: int array) (i: int) : int =
+    if guard1 i a.Length then a.[i] else 0
+
+let guard2 (i: int) (n: int) : bool = i >= 0 && i < n && n > 0
+let read2 (a: int array) (i: int) : int =
+    if guard2 i a.Length then a.[i] else 0
+
+let guard3 (i: int) (n: int) : bool = n > 0 && i >= 0 && n > i
+let read3 (a: int array) (i: int) : int =
+    if guard3 i a.Length then a.[i] else 0
+
+let guard4 (i: int) (n: int) : bool = i < n && 0 < n && 0 <= i
+let read4 (a: int array) (i: int) : int =
+    if guard4 i a.Length then a.[i] else 0
+
+let main () : int = 0

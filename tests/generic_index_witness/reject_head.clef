@@ -1,0 +1,9 @@
+/// @spec-test: rule.index.required@0062, rule.require.premise@0038, rule.saturation.identity@0239
+module GenericBounds
+
+let head<'T> (a: 'T array) : 'T =
+    require (a.Length > 0)
+    a.[1]
+
+let main () : int =
+    if head [true] then head [3] else 0

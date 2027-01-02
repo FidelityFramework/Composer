@@ -1,0 +1,8 @@
+/// @spec-test: rule.saturation.unbounded@0239, rule.arithmetic.integer-exact@0044, rule.prove.obligation@0039
+module Fixture
+
+let witness () : int =
+    prove (not (for i in -9223372036854775807 .. 9223372036854775807 -> i < 9223372036854775807))
+    0
+
+let main () : int = 0

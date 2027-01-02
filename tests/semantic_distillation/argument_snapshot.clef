@@ -1,0 +1,10 @@
+/// @spec-test: rule.index.required@0062, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+let inside (i: int) (n: int) : bool = i >= 0 && i < n
+
+let bad (a: int array) (i: int) : int =
+    let mutable cursor = i
+    if inside cursor (cursor <- -1; a.Length) then a.[cursor] else 0
+
+let main () : int = 0

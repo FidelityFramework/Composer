@@ -1,0 +1,15 @@
+/// @spec-test: rule.basis-frame.metric-required@0174, rule.saturation.evidence@0239, rule.algebra.blade-dimension@0174
+module Fixture
+
+algebra Seven =
+    basis a, b, c (+)
+    basis d, e (-)
+    basis f, g (0)
+
+module Nested =
+    algebra Eight =
+        basis a, b, c, d (+)
+        basis e, f, g (-)
+        basis h (0)
+
+let main () : int = 0

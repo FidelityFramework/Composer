@@ -1,0 +1,19 @@
+/// @spec-test: rule.saturation.identity@0239, rule.index.required@0062
+module Fixture
+
+let inlineCase (a: int array) (pStart: int) (initial: int) : int =
+    let mutable p = initial
+    if pStart + p >= 0 && pStart + p < a.Length then
+        a.[pStart + p]
+    else 0
+
+// Extracted
+
+
+let helperCase (a: int array) (pStart: int) (initial: int) : int =
+    let mutable p = initial
+    if pStart + p >= 0 && pStart + p < a.Length then
+        a.[p + pStart]
+    else 0
+
+let main () : int = 0

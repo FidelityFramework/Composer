@@ -1,0 +1,15 @@
+/// @spec-test: rule.saturation.identity@0239, rule.index.required@0062
+module Fixture
+
+let inlineCase (a: int array) (i: int) (k: int) : int =
+    require (0 <= k && i < 100 && k < 100)
+    if i + k < a.Length then a.[k + i] else 0
+
+// Extracted
+let position (i: int) (k: int) : int = k + i
+
+let helperCase (a: int array) (i: int) (k: int) : int =
+    require (0 <= k && i < 100 && k < 100)
+    if a.Length > position i k then a.[i + k] else 0
+
+let main () : int = 0

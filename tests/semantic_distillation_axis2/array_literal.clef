@@ -1,0 +1,21 @@
+/// @spec-test: rule.prove.obligation@0039
+module Fixture
+
+let inlineCase (x: int) : int =
+    let value =
+        let a = [x; 2]
+        a.Length
+    prove (value = 2)
+    0
+
+// Extracted
+let extract (x: int) : int =
+    let a = [x; 2]
+    a.Length
+
+let helperCase (x: int) : int =
+    let value = extract x
+    prove (value = 2)
+    0
+
+let main () : int = 0

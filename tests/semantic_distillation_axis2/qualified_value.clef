@@ -1,0 +1,20 @@
+/// @spec-test: rule.prove.obligation@0039
+module Fixture
+
+type Color = | Red = 0 | Blue = 1
+
+let inlineCase () : int =
+    let value = Color.Red
+    prove (value <> Color.Blue)
+    0
+
+// Extracted
+let extract () : Color =
+    Color.Red
+
+let helperCase () : int =
+    let value = extract ()
+    prove (value <> Color.Blue)
+    0
+
+let main () : int = 0

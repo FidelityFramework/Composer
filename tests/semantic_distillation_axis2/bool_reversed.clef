@@ -1,0 +1,18 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+let inlineCase (x: int) (y: int) : int =
+    require (x < y)
+    prove (y > x)
+    0
+
+// Extracted
+let extract (x: int) (y: int) : bool =
+    y > x
+
+let helperCase (x: int) (y: int) : int =
+    require (x < y)
+    prove (extract x y)
+    0
+
+let main () : int = 0

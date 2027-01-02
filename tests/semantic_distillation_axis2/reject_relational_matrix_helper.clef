@@ -1,0 +1,17 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039
+module Fixture
+
+let inlineCase (row: int) (cols: int) (col: int) : int =
+    require (0 <= row && row < 10 && 0 < cols && cols < 10 && 0 <= col && col < cols)
+    prove (row * cols + col = col + (cols + 1) * row)
+    0
+
+// Extracted
+let offset (row: int) (cols: int) (col: int) : int = col + cols * row
+
+let helperCase (row: int) (cols: int) (col: int) : int =
+    require (0 <= row && row < 10 && 0 < cols && cols < 10 && 0 <= col && col < cols)
+    prove (offset row cols col = col + (cols + 1) * row)
+    0
+
+let main () : int = 0

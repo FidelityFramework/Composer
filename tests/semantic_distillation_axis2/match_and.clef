@@ -1,0 +1,25 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+let inlineCase (a: int array) : int =
+    require (a.Length > 0)
+    let value =
+        match a with
+        | _ :: _ & xs -> xs.Length > 0
+        | _ -> false
+    prove (value)
+    0
+
+// Extracted
+let extract (a: int array) : bool =
+    match a with
+    | _ :: _ & xs -> xs.Length > 0
+    | _ -> false
+
+let helperCase (a: int array) : int =
+    require (a.Length > 0)
+    let value = extract a
+    prove (value)
+    0
+
+let main () : int = 0

@@ -1,0 +1,25 @@
+/// @spec-test: rule.mutable-storage.reads-same-value@0040, rule.saturation.dependencies@0239, rule.width-inference.no-silent-overflow@0234
+module Fixture
+
+let inlineCase (x: int) : int =
+    let mutable y = x
+    let mutable i = 0
+    while y = 1 do
+        y <- 0
+        i <- i + (y - x)
+    prove (i >= 0)
+    i
+
+// Extracted
+let run (x: int) : int =
+    let mutable y = x
+    let mutable i = 0
+    while y = 1 do
+        y <- 0
+        i <- i + (y - x)
+    prove (i >= 0)
+    i
+
+let helperCase (x: int) : int = run x
+
+let main () : int = 0

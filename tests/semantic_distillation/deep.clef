@@ -1,0 +1,11 @@
+/// @spec-test: rule.index.required@0062, rule.saturation.unbounded@0239
+module Fixture
+
+let guard0 (i: int) (n: int) : bool = 0 <= i && i < n
+// Expand the complete acyclic chain here in the R2G runner.
+let guard1 (i: int) (n: int) : bool = guard0 i n
+
+let read (a: int array) (i: int) : int =
+    if guard1 i a.Length then a.[i] else 0
+
+let main () : int = 0

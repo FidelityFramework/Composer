@@ -8,12 +8,16 @@
 #   4. Transitive gradeZero boundary-grade negative trap (CCS8090)
 #   5. Real jsir_gen --passes=source2ast,ast2jsir -> Farscape.Jsir Tier 0 / Tier 2 / Tier 3 saturation
 
+param([string]$ClefExe = (Join-Path $PSScriptRoot '../.artifacts/clef.exe'))
+
 $ErrorActionPreference = 'Stop'
 
 $ComposerRoot = Split-Path -Parent $PSScriptRoot
 $WorkspaceRoot = Split-Path -Parent $ComposerRoot
-$ClefExe = Join-Path $ComposerRoot '.artifacts\clef.exe'
 $FarscapeJsirFidproj = Join-Path $WorkspaceRoot 'Farscape\src\Farscape.Jsir.fidproj'
+if (-not (Test-Path $FarscapeJsirFidproj)) {
+    $FarscapeJsirFidproj = Join-Path $WorkspaceRoot 'Farscape\clef\Farscape.Jsir.fidproj'
+}
 
 if (-not (Test-Path $ClefExe)) {
     throw "Missing compiler binary: $ClefExe"

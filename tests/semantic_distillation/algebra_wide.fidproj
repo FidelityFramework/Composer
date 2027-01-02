@@ -1,0 +1,16 @@
+[package]
+name = "WideAlgebras"
+version = "0.1.0"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[build]
+output_kind = "executable"
+sources = [
+    "algebra_units/First.clef",
+    "algebra_wide.clef"
+]

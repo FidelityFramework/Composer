@@ -1,0 +1,6 @@
+/// @spec-test: rule.saturation.identity@0239, rule.power.integer-exponent-value@0098
+module Fixture
+
+let addTwo (n: int) : int = n + 2
+let square (n: int) : int = n ** 2
+let main () : int = 0

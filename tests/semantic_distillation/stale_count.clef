@@ -1,0 +1,15 @@
+/// @spec-test: rule.index.required@0062, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+type Table = { Items: int array; mutable Used: int }
+
+let occupied (t: Table) (i: int) : bool =
+    0 <= i && i < t.Used && t.Used <= t.Items.Length
+
+let bad (t: Table) : int =
+    if occupied t 0 then
+        t.Used <- 0
+        t.Items.[t.Used - 1]
+    else 0
+
+let main () : int = 0

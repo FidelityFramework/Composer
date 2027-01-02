@@ -1,0 +1,19 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039
+module Fixture
+
+let literal mask = 255
+
+let inlineCase (x: int) : int =
+    let bits = x &&& 255
+    prove (0 <= bits && bits <= 255)
+    0
+
+// Extracted
+let masked (v: int) : int = mask &&& v
+
+let helperCase (x: int) : int =
+    let bits = masked x
+    prove (0 <= bits && bits <= 255)
+    0
+
+let main () : int = 0

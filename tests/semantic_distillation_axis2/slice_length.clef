@@ -1,0 +1,21 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038, rule.slice.required@0067
+module Fixture
+
+let inlineCase (a: int array) (lo: int) (hi: int) : int =
+    require (0 <= lo && lo <= hi && hi < a.Length)
+    let value = a.[lo..hi].Length
+    prove (value = hi - lo + 1)
+    0
+
+// Extracted
+let extract (a: int array) (lo: int) (hi: int) : int =
+    require (0 <= lo && lo <= hi && hi < a.Length)
+    a.[lo..hi].Length
+
+let helperCase (a: int array) (lo: int) (hi: int) : int =
+    require (0 <= lo && lo <= hi && hi < a.Length)
+    let value = extract a lo hi
+    prove (value = hi - lo + 1)
+    0
+
+let main () : int = 0

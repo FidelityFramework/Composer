@@ -1,0 +1,24 @@
+/// @spec-test: rule.prove.obligation@0039, rule.contract.pure@0031
+module Fixture
+
+let make (x: int) : int -> bool = fun y -> x < y
+
+let inlineCase (x: int) (y: int) : int =
+    require (y < x)
+    let fn = make x
+    let value = fn y
+    prove (value)
+    0
+
+// Extracted
+let extract (x: int) (y: int) : bool =
+    let fn = make x
+    fn y
+
+let helperCase (x: int) (y: int) : int =
+    require (y < x)
+    let value = extract x y
+    prove (value)
+    0
+
+let main () : int = 0

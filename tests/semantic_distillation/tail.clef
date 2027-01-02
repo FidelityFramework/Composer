@@ -1,0 +1,10 @@
+/// @spec-test: rule.index.required@0062, rule.ensure.obligation@0038
+module Fixture
+
+let bad (a: int array) (n: int) : int =
+    require (0 < n && n < a.Length)
+    require (for k in 0 .. n - 1 -> a.[k] > 0)
+    ensure fun r -> r > 0
+    a.[n]
+
+let main () : int = 0

@@ -1,0 +1,14 @@
+/// @spec-test: rule.index.required@0062, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+type Inner = { mutable I: int }
+type Outer = { Cell: Inner }
+
+let bad (a: int array) (s: Outer) : int =
+    let alias = s.Cell
+    if 0 <= s.Cell.I && s.Cell.I < a.Length then
+        alias.I <- -1
+        a.[s.Cell.I]
+    else 0
+
+let main () : int = 0

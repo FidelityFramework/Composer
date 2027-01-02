@@ -141,6 +141,8 @@ open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
 // S3-1: Authoritative bound-cert verifier rejects missing, tampered, or cross-site certs fail-closed
 let testS3_1 () : bool =
     let mutable ok = true
+    let ast = astSoaCreate 16
+    let ex : int array = Array.zeroCreate 0
     let phgHdr : int array = Array.zeroCreate 32
     let phgObs = phgObsSoaCreate 8
     let phgCts = phgCtsSoaCreate 8
@@ -154,7 +156,7 @@ let testS3_1 () : bool =
     phgObs.Site.[0] <- nodeIndex 10
     phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] <- 1
     phgHdr.[phgHdrSlot PhgHdrSlot.ObStatic] <- 1
-    let rMissing = pkShadowVerifyProject phgHdr phgObs phgCts form false ledger shStats
+    let rMissing = pkShadowVerifyProject ast ex phgHdr phgObs phgCts form false ledger shStats
     if rMissing || shStats.[8] <> 1 then ok <- false
     // Now attach a genuine bound cert -> MUST PASS!
     let premOut : int array = Array.zeroCreate 3
@@ -163,13 +165,13 @@ let testS3_1 () : bool =
     if c0 < 0 then ok <- false
     else
         liveCertRecordObs ledger 0 c0 premOut.[0] g0 premOut.[1] premOut.[2]
-        let rValid = pkShadowVerifyProject phgHdr phgObs phgCts form false ledger shStats
+        let rValid = pkShadowVerifyProject ast ex phgHdr phgObs phgCts form false ledger shStats
         if not rValid || shStats.[4] <> 0 || shStats.[11] <> 0 then ok <- false
         // Tamper 1 bit in cert I64 payload (change divisor/quotient) -> MUST FAIL CLOSED with rejectedCerts=1!
         let i64Off = ledger.Buf.CertI64Off.[c0].Idx
         if i64Off >= 0 && i64Off < ledger.Buf.I64Pool.Length then
             ledger.Buf.I64Pool.[i64Off] <- ledger.Buf.I64Pool.[i64Off] + 1
-            let rTamper = pkShadowVerifyProject phgHdr phgObs phgCts form false ledger shStats
+            let rTamper = pkShadowVerifyProject ast ex phgHdr phgObs phgCts form false ledger shStats
             ledger.Buf.I64Pool.[i64Off] <- ledger.Buf.I64Pool.[i64Off] - 1
             if rTamper || shStats.[11] <> 1 then ok <- false
         else ok <- false
@@ -187,9 +189,12 @@ let testS3_1 () : bool =
     let octR : int array = [ 2; 1 ]
     let octT : int array = [ 1; 3 ]
     let octW : int array = [ 0; 0 ]
-    let octC = pkEmitBoundOctagonCycle pinLedger 0 0 0 CGOAL_CONTRACT (certMix64 3101 88) octL octR octT octW 2 pinOut
+    let octGoal = certComputeGoalHash CGOAL_CONTRACT 88 88 (int ContractKind.Prove) 87
+    let octC = pkEmitBoundOctagonCycle pinLedger 88 88 1 CGOAL_CONTRACT octGoal octL octR octT octW 2 pinOut
     let octPremH = pinOut.[0]
-    let seqC = pkEmitBoundSequentChild pinLedger 88 88 1 CGOAL_CONTRACT (certMix64 4406 88) CDAG_HDR_PLAIN octC octPremH pinOut
+    let crossSite = pkEmitBoundSequentChild pinLedger 88 89 1 CGOAL_CONTRACT octGoal CDAG_HDR_PLAIN octC octPremH pinOut
+    if crossSite >= 0 then ok <- false
+    let seqC = pkEmitBoundSequentChild pinLedger 88 88 1 CGOAL_CONTRACT octGoal CDAG_HDR_PLAIN octC octPremH pinOut
     if octC < 0 || seqC <= octC then ok <- false
     ok
 
@@ -198,7 +203,7 @@ let testS3_3 () : bool =
     let mutable ok = true
     let journal = phgNewJournal ()
     let relEnv = relEnvStoreWithJournal journal REL_LIA_ALLOC_LEN
-    let astVals : PhgValueTable array = Array.create 1 { Rows = Array.zeroCreate 64; Slots = Array.zeroCreate 64; Used = 0 }
+    let astVals = (astSoaCreate 16).Values
     let fEnv = fEnvStoreCreate astVals CC_POOL_FENV_LEN
     let fMeta : int array = Array.zeroCreate FMETA_LEN
     let ccPool = ccPoolStoreCreate ()
@@ -372,7 +377,8 @@ let testS3_4 () : bool =
     let auditOut : int array = Array.zeroCreate 2
     let solvesBefore = sc.LiaDag.Hdr.[PDAG_TOTAL_SOLVES]
     let unsatBefore = sc.LiaDag.Hdr.[PDAG_TOTAL_UNSAT]
-    let r = pkLiaCheckUnsatAuditedLive sc ledger inRows 0 inRhs 0 4 2 fmScratch 0 1 auditOut
+    let goal = certComputeGoalHash CGOAL_CONTRACT 0 1 (int ContractKind.Prove) 2
+    let r = pkLiaCheckUnsatAuditedLive 0 1 1 goal sc ledger inRows 0 inRhs 0 4 2 fmScratch 0 1 auditOut
     if not r || auditOut.[1] <> 1 then ok <- false
     // Must solve EXACTLY ONCE (single-pass!), NOT twice!
     if sc.LiaDag.Hdr.[PDAG_TOTAL_SOLVES] <> solvesBefore + 1 then ok <- false
@@ -386,7 +392,7 @@ let testS3_4 () : bool =
     if cIdx < 0 || ledger.LastState.[LCL_LAST_FAM] <> CFAM_LINEAR_CUT then ok <- false
     // Feasible system MUST return false in single pass!
     inRhs.[0] <- 2 // 2*x0 + 2*x1 <= 2 and -2*x0 - 2*x1 <= -1 => x0 + x1 = 1 (SAT!)
-    let rSat = pkLiaCheckUnsatAuditedLive sc ledger inRows 0 inRhs 0 4 2 fmScratch 0 1 auditOut
+    let rSat = pkLiaCheckUnsatAuditedLive 0 1 1 goal sc ledger inRows 0 inRhs 0 4 2 fmScratch 0 1 auditOut
     if rSat then ok <- false
     if sc.LiaDag.Hdr.[PDAG_TOTAL_SOLVES] <> solvesBefore + 2 then ok <- false
     ok

@@ -187,7 +187,7 @@ try {
         Write-Host "    open     ($nOpn): direct_Yes_or_Unknown=$opnDirect, unexpected=$($opnUnexpected.Count)"
 
         if ($accUnexpected.Count -eq 0 -and $accDirect -ge 99) {
-            Pass "G4-A3 Accepted parity: $accDirect/114 direct Yes + $accBucket/114 documented (4 InvSynth, 2 i64, 1 PureLazyForce, 8 InterprocClosure)"
+            Pass "G4-A3 Accepted parity: $accDirect/114 direct Yes + $accBucket/114 documented (InvSynth, i64, PureLazyForce, InterprocClosure)"
         } else {
             Fail "G4-A3 Accepted parity" "direct=$accDirect unexpected=$($accUnexpected -join ', ')"
         }
@@ -503,7 +503,7 @@ let testAll18FamiliesAndBindings () : int =
 
     // 7. CFAM_SEQ
     cases <- cases + 1
-    let g7 = certComputeGoalHash CGOAL_OBLIGATION 7 70 1 0
+    let g7 = certComputeGoalHash CGOAL_OBLIGATION 7 70 (int ObligationKind.ArrBounds) 0
     let c7 = pkEmitBoundSeq l 7 70 0 CGOAL_OBLIGATION g7 CSEQ_SLICE_LEN 10 2 7 5 pOut
     let ok7 = c7 >= 0 && checkBound l c7 7 70 pOut g7 = CERT_VERDICT_ACCEPTED
     let i64o7 = getCertI64Off cb c7
@@ -574,8 +574,8 @@ let testAll18FamiliesAndBindings () : int =
 
     // 12. CFAM_ALGEBRA (p=3, mA=3={0,1}, mB=5={0,2} => XOR closure = {0,1,2,3} = mask 15)
     cases <- cases + 1
-    let g12 = certComputeGoalHash CGOAL_OBLIGATION 12 120 1 0
-    let c12 = pkEmitBoundAlgebraDecl l 12 120 0 CGOAL_OBLIGATION g12 3 0 0 3 5 15 pOut
+    let g12 = certComputeGoalHash CGOAL_DECL 12 120 1 0
+    let c12 = pkEmitBoundAlgebraDecl l 12 120 0 CGOAL_DECL g12 3 0 0 3 5 15 pOut
     let ok12 = c12 >= 0 && checkBound l c12 12 120 pOut g12 = CERT_VERDICT_ACCEPTED
     let i64o12 = getCertI64Off cb c12
     setI64 cb (i64o12 + 2) (7)
@@ -843,12 +843,14 @@ let testAll18FamiliesAndBindings () : int =
     // 18b: ByCases
     cases <- cases + 1
     let g18b = certComputeGoalHash CGOAL_OBLIGATION 182 182 1 0
+    let base18b = pkEmitBoundFarkasGap l 182 182 0 CGOAL_OBLIGATION g18b 0 0 5 pOut
+    let step18b = pkEmitBoundOctagonDiff l 182 182 0 CGOAL_OBLIGATION g18b (-1) pOut
     let _ = liveCertEnsureBuf l 1 20 20 0
     let i32o18b = certTopI32 cb; let i64o18b = certTopI64 cb; let bo18b = certTopByte cb
-    // stepCnt=3, renCnt=0, mrenCnt=0: s0=CHILD(c1)->g18b, s1=CHILD(c3)->g18b, s2=BY_CASES(0,1)
+    // stepCnt=3, renCnt=0, mrenCnt=0: s0=CHILD(base18b)->g18b, s1=CHILD(step18b)->g18b, s2=BY_CASES(0,1)
     let _ = certPushI32 cb 3; let _ = certPushI32 cb 0; let _ = certPushI32 cb 0
-    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb c1; let _ = certPushI32 cb 0
-    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb c3; let _ = certPushI32 cb 0
+    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb base18b; let _ = certPushI32 cb 0
+    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb step18b; let _ = certPushI32 cb 0
     let _ = certPushI32 cb CDAG_STEP_BY_CASES; let _ = certPushI32 cb 0; let _ = certPushI32 cb 1
     let _ = certPushI64 cb 0; let _ = certPushI64 cb g18b; let _ = certPushI64 cb 0; let _ = certPushI64 cb 0
     let _ = certPushI64 cb 0; let _ = certPushI64 cb g18b; let _ = certPushI64 cb 0; let _ = certPushI64 cb 0
@@ -866,13 +868,15 @@ let testAll18FamiliesAndBindings () : int =
     // 18c: ByInduction tag-0 ren (CDAG_HDR_PLAIN) + tag-2 mren (CDAG_HDR_CONTENTS)
     cases <- cases + 1
     let g18c = certComputeGoalHash CGOAL_OBLIGATION 183 183 1 0
+    let base18c = pkEmitBoundFarkasGap l 183 183 0 CGOAL_OBLIGATION g18c 0 0 5 pOut
+    let step18c = pkEmitBoundOctagonDiff l 183 183 0 CGOAL_OBLIGATION g18c (-1) pOut
     let _ = liveCertEnsureBuf l 2 40 40 0
     let i32o18c = certTopI32 cb; let i64o18c = certTopI64 cb; let bo18c = certTopByte cb
-    // Tag-0 plain: stepCnt=3, renCnt=1 [(1,2)], mrenCnt=0; s0=CHILD(c1) concl=g18c; s1=CHILD(c3) hyp=g18c concl=g18c; s2=BY_INDUCTION(0,1) aux0=1 aux1=0
+    // Tag-0 plain: stepCnt=3, renCnt=1 [(1,2)], mrenCnt=0; s0=CHILD(base18c) concl=g18c; s1=CHILD(step18c) hyp=g18c concl=g18c; s2=BY_INDUCTION(0,1) aux0=1 aux1=0
     let _ = certPushI32 cb 3; let _ = certPushI32 cb 1; let _ = certPushI32 cb 0
     let _ = certPushI32 cb 1; let _ = certPushI32 cb 2
-    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb c1; let _ = certPushI32 cb 0
-    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb c3; let _ = certPushI32 cb 0
+    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb base18c; let _ = certPushI32 cb 0
+    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb step18c; let _ = certPushI32 cb 0
     let _ = certPushI32 cb CDAG_STEP_BY_INDUCTION; let _ = certPushI32 cb 0; let _ = certPushI32 cb 1
     let _ = certPushI64 cb 0; let _ = certPushI64 cb g18c; let _ = certPushI64 cb 0; let _ = certPushI64 cb 0
     let _ = certPushI64 cb g18c; let _ = certPushI64 cb g18c; let _ = certPushI64 cb 0; let _ = certPushI64 cb 0
@@ -887,12 +891,14 @@ let testAll18FamiliesAndBindings () : int =
 
     // Tag-2 contents: stepCnt=3, renCnt=1 [(1,2)], mrenCnt=1 [(3,4)]
     let g18d = certComputeGoalHash CGOAL_OBLIGATION 184 184 1 0
+    let base18d = pkEmitBoundFarkasGap l 184 184 0 CGOAL_OBLIGATION g18d 0 0 5 pOut
+    let step18d = pkEmitBoundOctagonDiff l 184 184 0 CGOAL_OBLIGATION g18d (-1) pOut
     let i32o18d = certTopI32 cb; let i64o18d = certTopI64 cb; let bo18d = certTopByte cb
     let _ = certPushI32 cb 3; let _ = certPushI32 cb 1; let _ = certPushI32 cb 1
     let _ = certPushI32 cb 1; let _ = certPushI32 cb 2
     let _ = certPushI32 cb 3; let _ = certPushI32 cb 4
-    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb c1; let _ = certPushI32 cb 0
-    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb c3; let _ = certPushI32 cb 0
+    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb base18d; let _ = certPushI32 cb 0
+    let _ = certPushI32 cb CDAG_STEP_CHILD_CERT; let _ = certPushI32 cb step18d; let _ = certPushI32 cb 0
     let _ = certPushI32 cb CDAG_STEP_BY_INDUCTION; let _ = certPushI32 cb 0; let _ = certPushI32 cb 1
     let _ = certPushI64 cb 0; let _ = certPushI64 cb g18d; let _ = certPushI64 cb 0; let _ = certPushI64 cb 0
     let _ = certPushI64 cb g18d; let _ = certPushI64 cb g18d; let _ = certPushI64 cb 0; let _ = certPushI64 cb 0
@@ -1010,6 +1016,8 @@ let testAll18FamiliesAndBindings () : int =
     // 21. PART C: Fabricated-Proved Shadow & FormKernelDriver Rejection Tests (3 cases!)
     cases <- cases + 1
     // C1: Fabricated legacy Static (Proved) obligation with NO bound certificate -> diffs > 0!
+    let ast = astSoaCreate 8
+    let ex : int array = Array.zeroCreate 0
     let phgHdrC1 : int array = Array.zeroCreate 32
     let phgObsC1 = phgObsSoaCreate 8
     let phgCtsC1 = phgCtsSoaCreate 8
@@ -1020,7 +1028,7 @@ let testAll18FamiliesAndBindings () : int =
     let lC1 = liveCertLedgerCreate 8 8
     lC1.Enabled.[0] <- 1
     let shStats1 : int array = Array.zeroCreate 16
-    let shOk1 = pkShadowVerifyProject phgHdrC1 phgObsC1 phgCtsC1 f true lC1 shStats1
+    let shOk1 = pkShadowVerifyProject ast ex phgHdrC1 phgObsC1 phgCtsC1 f true lC1 shStats1
     let fkC1 = fkRunWholeKernel f phgHdrC1 phgObsC1 phgCtsC1 lC1 fkStats
     let c1Rejected = (not shOk1) && shStats1.[4] > 0 && fkC1.FormDiffs > 0
 
@@ -1036,7 +1044,7 @@ let testAll18FamiliesAndBindings () : int =
     let lC2 = liveCertLedgerCreate 8 8
     lC2.Enabled.[0] <- 1
     let shStats2 : int array = Array.zeroCreate 16
-    let shOk2 = pkShadowVerifyProject phgHdrC2 phgObsC2 phgCtsC2 f true lC2 shStats2
+    let shOk2 = pkShadowVerifyProject ast ex phgHdrC2 phgObsC2 phgCtsC2 f true lC2 shStats2
     let fkC2 = fkRunWholeKernel f phgHdrC2 phgObsC2 phgCtsC2 lC2 fkStats
     let c2Rejected = (not shOk2) && shStats2.[4] > 0 && fkC2.FormDiffs > 0
 
@@ -1051,7 +1059,7 @@ let testAll18FamiliesAndBindings () : int =
         // Tamper the premise hash in SitePremPool BEFORE shadow verification!
         setPrem lC3 pOutC3.[1] (getPrem lC3 pOutC3.[1] ^^^ 1)
     let shStats3 : int array = Array.zeroCreate 16
-    let shOk3 = pkShadowVerifyProject phgHdrC1 phgObsC1 phgCtsC1 f true lC3 shStats3
+    let shOk3 = pkShadowVerifyProject ast ex phgHdrC1 phgObsC1 phgCtsC1 f true lC3 shStats3
     let fkC3 = fkRunWholeKernel f phgHdrC1 phgObsC1 phgCtsC1 lC3 fkStats
     let c3Rejected = (not shOk3) && shStats3.[4] > 0 && fkC3.FormDiffs > 0
 
@@ -1134,7 +1142,7 @@ let main (_argv: string array) : int =
     $outBuildT = & $ClefExe compile $harnessProj --no-cache -o $harnessExe 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0 -and (Test-Path $harnessExe)) {
         $outRunT = & $harnessExe 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $outRunT -match "G4-TAMPER-SUMMARY cases=(\d+) failures=0") {
+        if ($LASTEXITCODE -eq 0 -and $outRunT -match "G4-TAMPER-SUMMARY cases=(\d+) failures=0\b" -and [int]$Matches[1] -ge 34) {
             $tCases = $Matches[1]
             Pass "G4-B1 Native 18-family 1-bit/1-field tamper + 5 real formats + star-hub bridges + sequent DAG + EmittedSoA + fabricated-Proved suite: $tCases/$tCases PASS (0 failures)"
         } else {

@@ -1,0 +1,21 @@
+/// @spec-test: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040, rule.prove.obligation@0039, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let inlineCase (a: int) (b: int) : int =
+    require (a >= 0 && b >= 0)
+    prove (a + b >= 0)
+    let total = a + b
+    prove (total >= 0)
+    total
+
+// Extracted
+let sum (x: int) (y: int) : int = x + y
+
+let helperCase (a: int) (b: int) : int =
+    require (a >= 0 && b >= 0)
+    prove (sum a b >= 0)
+    let total = sum a b
+    prove (total >= 0)
+    total
+
+let main () : int = 0

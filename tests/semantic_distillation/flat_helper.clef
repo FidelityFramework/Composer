@@ -1,0 +1,11 @@
+/// @spec-test: rule.index.required@0062, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let width () : int = 4
+let flatIdx (r: int) (c: int) : int = r * width () + c
+
+let read (a: int array) (r: int) (c: int) : int =
+    require (a.Length >= 16 && 0 <= r && r < 4 && 0 <= c && c < 4)
+    a.[flatIdx r c]
+
+let main () : int = 0

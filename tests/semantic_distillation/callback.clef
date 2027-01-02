@@ -1,0 +1,13 @@
+/// @spec-test: rule.index.required@0062, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+let invoke (write: int array -> unit) (a: int array) : unit = write a
+
+let bad (a: int array) (p: int array) : int =
+    require (p.Length > 0)
+    if p.[0] >= 0 && p.[0] < a.Length then
+        invoke (fun q -> if q.Length > 0 then q.[0] <- -1) p
+        a.[p.[0]]
+    else 0
+
+let main () : int = 0

@@ -1,0 +1,23 @@
+/// @spec-test: rule.index.required@0062, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+let inlineCase (a: int array) (i: int) : int =
+    let mutable k = i
+    let alias = &k
+    if k >= 0 && k < a.Length then
+        k <- -1
+        a.[k]
+    else 0
+
+// Extracted
+let invalidate (k: byref<int>) : unit = k <- -1
+
+let helperCase (a: int array) (i: int) : int =
+    let mutable k = i
+    let alias = &k
+    if k >= 0 && k < a.Length then
+        invalidate alias
+        a.[k]
+    else 0
+
+let main () : int = 0

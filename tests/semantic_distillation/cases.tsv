@@ -1,0 +1,653 @@
+bounds	ok	readAt	-	-
+stride_admissible	ok	-	-	-
+observed_index	ok	read,scan,scan	-	-
+reject_sum_operand	CCS8483	6	23	ArrayBoundsUnsettled
+reject_sum_mutation	CCS8483	10	11	ArrayBoundsUnsettled
+reject_field_sum_operand	CCS8483	8	64	ArrayBoundsUnsettled
+flagship	ok	readAt	inBounds.ensure	-
+alias	ok	read	-	-
+negative_index	CCS8350	8	42	ArrayIndexBounds
+at_length	CCS8350	7	46	ArrayIndexBounds
+lower_missing	CCS8483	7	31	ArrayBoundsUnsettled
+slice	ok	window	-	-
+slice_end	ok	window	window.require	-
+slice_reverse	ok	window	window.require	-
+slice_negative	CCS8350	9	40	ArrayIndexBounds
+slice_oversize	CCS8483	9	44	SliceBoundsUnsettled
+slice_wrap	CCS8483	8	44	SliceBoundsUnsettled
+flat_literal	ok	read	read.require	-
+flat_named	ok	read	read.require	-
+flat_helper	ok	read	read.require	-
+flat_symbolic	ok	read	read.require,read.require,read.prove	-
+flat_negative	CCS8350	8	5	ArrayIndexBounds
+flat_overflow	CCS8483	8	5	PostconditionUnsettled
+flat_row	CCS8483	8	5	ArrayBoundsUnsettled
+flat_col	CCS8483	8	5	ArrayBoundsUnsettled
+cmp_direct	ok	read	-	-
+cmp_reversed	ok	read	-	-
+cmp_negated	ok	read	-	-
+cmp_implication	CCS8483	9	46	ArrayBoundsUnsettled
+helpers	ok	read,flat,sliceAt,compareAt	inBounds.ensure,flat.require,sliceAt.require	-
+soa	ok	index	-	-
+accessor	ok	tokStart,read	tokStart.require,offset.require,offset.require,nested.require,nested.require,read.require,read.require,read.require,read.require	-
+wrong_buffer	CCS8483	21	11	ArrayBoundsUnsettled
+invalid_token	CCS8482	11	5	PreconditionRefuted
+stale_buffer	CCS8483	14	11	ArrayBoundsUnsettled
+mutable_control	ok	read	-	-
+mutable_receiver	CCS8483	14	11	ArrayBoundsUnsettled
+count_fn	ok	read	-	-
+count_rec	ok	read	-	-
+count_du	ok	read	-	-
+count_ast	ok	read	-	-
+wrong_store	CCS8483	10	28	ArrayBoundsUnsettled
+stale_count	CCS8350	12	11	ArrayIndexBounds
+failed_reservation	CCS8350	11	21	ArrayIndexBounds
+deep	ok	read	-	-
+dag	ok	read	-	-
+induction	ok	read	countDown.require,countDown.decreases,countDown.ensure,countDown.decreases,countDown.require,countDown.ensure,read.require,read.require	-
+recursion	CCS8486	7	14	LemmaNotTotal
+mutual	CCS8486	8	14	LemmaNotTotal
+impure	CCS8480	8	14	ContractImpureExpression
+captured	CCS8483	11	9	ArrayBoundsUnsettled
+callback	CCS8483	10	9	ArrayBoundsUnsettled
+byref_alias	CCS8483	13	9	ArrayBoundsUnsettled
+global_write	CCS8483	11	9	ArrayBoundsUnsettled
+ffi	CCS8480	10	14	ContractImpureExpression
+nested_write	CCS8483	11	9	ArrayBoundsUnsettled
+snapshot	ok	read	-	-
+snapshot_args	ok	read	read.require,valid.require	-
+argument_snapshot	CCS8350	8	52	ArrayIndexBounds
+disjoint	ok	read,read,read,read,read,read	read.require,read.prove	-
+branch_join	ok	read	-	-
+branch_partial	CCS8483	6	19	ArrayBoundsUnsettled
+matrix	ok	read0,read1,read2,read3,read4	linear0.require,linear0.require,linear0.ensure,linear1.require,linear1.require,linear1.ensure,linear2.require,linear2.require,linear2.ensure,linear3.require,linear3.require,linear3.ensure,linear4.require,linear4.require,linear4.ensure	-
+prefix	ok	append,append,append,append	append.require,append.require,append.prove	-
+prefix_growth	ok	grow,grow,grow,grow	grow.require,grow.require,grow.prove	-
+prefix_last	ok	last,last	last.require,last.require,last.ensure	-
+tail	CCS8483	7	5	PostconditionUnsettled
+discarded	CCS8482	7	5	PostconditionRefuted
+overwrite	CCS8483	7	5	PostconditionUnsettled
+safe_arithmetic	ok	-	invert.require,invert.ensure,classify.require,classify.ensure,classify.ensure	-
+overflow	CCS8483	6	5	PostconditionUnsettled
+negate	CCS8483	7	5	PostconditionUnsettled
+bump_guard	CCS8483	7	5	ContractFalsifiable
+shadow	CCS8483	9	5	ContractFalsifiable
+algebra	ok	-	-	PGA,SpaceTime
+algebra_wide	ok	-	-	Axis,Seven,Eight
+flat_direct	ok	read	read.require	-
+negate_direct	ok	read	read.require	-
+product_guard	CCS8483	6	30	ArrayBoundsUnsettled
+sum_direct	CCS8483	5	40	ArrayBoundsUnsettled
+occupancy_reserve	ok	read	-	-
+negate_min	CCS8483	8	5	PostconditionUnsettled
+bump_max	CCS8482	8	5	PostconditionRefuted
+empty_slice	ok	window	-	-
+max_endpoint	ok	-	witness.prove	-
+actual_wrap	CCS8483	10	26	PreconditionUnsettled
+actual_safe	ok	-	need.require,good.require,good.require	-
+actual_direct_safe	ok	-	need.require,good.require,good.require	-
+actual_block_safe	ok	-	need.require,good.require,good.require	-
+actual_direct_wrap	CCS8483	9	5	PreconditionUnsettled
+actual_block_wrap	CCS8483	13	5	PreconditionUnsettled
+actual_div_min	CCS8483	9	5	PreconditionUnsettled
+actual_mod_min	CCS8483	9	5	PreconditionUnsettled
+actual_shift_wrap	CCS8483	10	5	PreconditionUnsettled
+actual_ops_safe	ok	-	need.require,divide.require,divide.require,modulo.require,modulo.require,shift.require,shift.require	-
+linear_chain	ok	-	same.prove	-
+wide_application	ok	-	checkPacket.prove	-
+wide_mismatch	CCS8482	11	5	ContractRefuted
+wide_witness	ok	-	witness.prove	-
+boolean_chain	ok	-	invert.require,invert.prove	-
+boolean_false	CCS8482	6	5	ContractRefuted
+check_projection	ok	-	guarded.require,guarded.check	-
+check_projection_refuted	CCS8482	6	5	CheckRefuted
+actual_opaque_bound	ok	-	capacity.require,capacity.ensure,capacity.ensure,consume.require,good.require,good.require,good.require	-
+actual_opaque_bound_bad	CCS8483	17	5	PreconditionUnsettled
+arithmetic_chain	ok	-	identity.prove	-
+arithmetic_false	CCS8482	5	5	ContractRefuted
+pair/abs	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/abs	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/add	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/add	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/anonymous	inline	ok	-	inlineCase.require,inlineCase.prove	RegionLifetime
+pair/anonymous	helper	ok	-	helperCase.require,helperCase.prove	RegionLifetime
+pair/array_create	inline	ok	-	inlineCase.require,inlineCase.prove	RegionLifetime,RangeBounds
+pair/array_create	helper	ok	-	extract.require,helperCase.require,helperCase.prove,helperCase.require	RegionLifetime,RangeBounds
+pair/array_exists	inline	ok	-	inlineCase.require,inlineCase.prove	DivNonZero,ArrBounds*70,RangeBounds*7,RegionLifetime*60
+pair/array_exists	helper	ok	-	helperCase.require,helperCase.prove	DivNonZero,ArrBounds*70,RangeBounds*7,RegionLifetime*60
+pair/array_forall	inline	ok	inlineCase	inlineCase.require,inlineCase.require,inlineCase.prove	ArrBounds
+pair/array_forall	helper	ok	helperCase	helperCase.require,helperCase.require,helperCase.prove	DivNonZero,ArrBounds*74,RangeBounds*7,RegionLifetime*60
+pair/array_length	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/array_length	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/array_literal	inline	ok	-	inlineCase.prove	RegionLifetime
+pair/array_literal	helper	ok	-	helperCase.prove	RegionLifetime
+pair/bit_and	inline	ok	-	inlineCase.prove	-
+pair/bit_and	helper	ok	-	helperCase.prove	-
+pair/bit_or	inline	ok	-	inlineCase.prove	-
+pair/bit_or	helper	ok	-	helperCase.prove	-
+pair/body_ensure	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/body_ensure	helper	ok	-	lt.ensure,helperCase.require,helperCase.prove	-
+pair/bool_and_order	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_and_order	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/bool_biconditional	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_biconditional	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/bool_conditional_bool	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_conditional_bool	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/bool_de_morgan	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_de_morgan	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/bool_de_morgan_or	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_de_morgan_or	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/bool_disequality	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_disequality	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/bool_double_not	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_double_not	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/bool_false	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_false	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/bool_negated	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_negated	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/bool_or_order	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_or_order	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/bool_reversed	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_reversed	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/bool_true	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/bool_true	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/boolean_alias	inline	ok	inlineCase	-	ArrBounds
+pair/boolean_alias	helper	ok	helperCase	-	ArrBounds
+pair/captured	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/captured	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/cast	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/cast	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/chain_012	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/chain_012	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/chain_021	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/chain_021	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/chain_102	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/chain_102	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/chain_120	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/chain_120	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/chain_201	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/chain_201	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/chain_210	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/chain_210	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/clamp	inline	ok	-	inlineCase.prove	RangeBounds
+pair/clamp	helper	ok	-	helperCase.prove	RangeBounds
+pair/complement	inline	ok	-	inlineCase.prove	-
+pair/complement	helper	ok	-	helperCase.prove	-
+pair/composite_index	inline	ok	inlineCase,inlineCase	inlineCase.require,inlineCase.prove	ArrBounds,ArrBounds
+pair/composite_index	helper	ok	extract,helperCase	extract.require,helperCase.require,helperCase.prove,helperCase.require	ArrBounds,ArrBounds
+pair/comprehension	inline	ok	-	inlineCase.require,inlineCase.prove	RegionLifetime
+pair/comprehension	helper	ok	-	helperCase.require,helperCase.prove	RegionLifetime
+pair/conditional	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/conditional	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/correlated	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/correlated	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/destructure	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/destructure	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/diamond	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/diamond	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/discard_unit	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/discard_unit	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/divide	inline	ok	-	inlineCase.require,inlineCase.prove	DivNonZero
+pair/divide	helper	ok	-	extract.require,helperCase.require,helperCase.prove,helperCase.require	DivNonZero
+pair/du_constructor	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/du_constructor	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/element	inline	ok	inlineCase,inlineCase	inlineCase.require,inlineCase.prove	ArrBounds,ArrBounds
+pair/element	helper	ok	extract,helperCase	extract.require,helperCase.require,helperCase.prove,helperCase.require	ArrBounds,ArrBounds
+pair/elif	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/elif	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/ensure_only	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/ensure_only	helper	ok	-	leFromLt.require,leFromLt.ensure,helperCase.require,helperCase.contract,helperCase.require	-
+pair/enum_cast	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/enum_cast	helper	ok	-	extract.require,helperCase.require,helperCase.prove,helperCase.require	-
+pair/exists	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/exists	helper	ok	-	helperCase.require,helperCase.prove,helperCase.contract	-
+pair/exists_element	inline	ok	inlineCase	inlineCase.require,inlineCase.prove	ArrBounds
+pair/exists_element	helper	ok	helperCase	helperCase.require,helperCase.contract,helperCase.prove	ArrBounds
+pair/exists_witness	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/exists_witness	helper	ok	-	helperCase.require,helperCase.prove,helperCase.contract	-
+pair/field	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/field	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/float	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/float	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/forall	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/forall	helper	ok	-	helperCase.require,helperCase.prove,helperCase.contract	-
+pair/forall_element	inline	ok	inlineCase	inlineCase.require,inlineCase.require,inlineCase.prove	ArrBounds
+pair/forall_element	helper	ok	helperCase	helperCase.require,helperCase.require,helperCase.prove,helperCase.contract	ArrBounds
+pair/fst	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/fst	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/generic	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/generic	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/generic_record	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/generic_record	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/goal_lt	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/goal_lt	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/hof	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/hof	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/implications	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/implications	helper	ok	-	lt.ensure,lt.ensure,helperCase.require,helperCase.prove	-
+pair/lambda	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/lambda	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/let	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/let	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/literal_string	inline	ok	-	inlineCase.prove	-
+pair/literal_string	helper	ok	-	helperCase.prove	-
+pair/local_write	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/local_write	helper	ok	-	extract.require,extract.ensure,helperCase.require,helperCase.prove,helperCase.require	-
+pair/local_write_result	inline	ok	-	inlineCase.require,inlineCase.ensure	-
+pair/local_write_result	helper	ok	-	extract.require,extract.ensure,helperCase.require,helperCase.ensure,helperCase.require	-
+pair/loop_result	inline	ok	-	inlineCase.require,inlineCase.ensure,inlineCase.invariant,inlineCase.decreases	-
+pair/loop_result	helper	ok	-	count.require,count.ensure,count.invariant,count.decreases,helperCase.require,helperCase.ensure,helperCase.require	-
+pair/match_and	inline	ok	-	inlineCase.require,inlineCase.prove	ArrBounds,ArrBounds
+pair/match_and	helper	ok	-	helperCase.require,helperCase.prove	ArrBounds,ArrBounds
+pair/match_array	inline	ok	-	inlineCase.require,inlineCase.prove	ArrBounds
+pair/match_array	helper	ok	-	helperCase.require,helperCase.prove	ArrBounds
+pair/match_bool	inline	ok	-	inlineCase.require,inlineCase.prove	MatchExhaustive
+pair/match_bool	helper	ok	-	helperCase.require,helperCase.prove	MatchExhaustive
+pair/match_cons	inline	ok	-	inlineCase.require,inlineCase.prove	ArrBounds,ArrBounds
+pair/match_cons	helper	ok	-	helperCase.require,helperCase.prove	ArrBounds,ArrBounds
+pair/match_du	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/match_du	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/match_enum	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/match_enum	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/match_guard	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/match_guard	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/match_int	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/match_int	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/match_nested	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/match_nested	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/match_or	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/match_or	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/match_qualified	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/match_qualified	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/match_record	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/match_record	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/match_tuple	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/match_tuple	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/max	inline	ok	-	inlineCase.prove	-
+pair/max	helper	ok	-	helperCase.prove	-
+pair/measures	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/measures	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/min	inline	ok	-	inlineCase.prove	-
+pair/min	helper	ok	-	helperCase.prove	-
+pair/multihop	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/multihop	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/multiple_ensure	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/multiple_ensure	helper	ok	-	lt.ensure,lt.ensure,helperCase.require,helperCase.prove	-
+pair/mutual	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/mutual	helper	ok	-	left.require,left.decreases,left.ensure,right.require,right.decreases,right.ensure,helperCase.require,helperCase.prove,helperCase.require,left.require,left.ensure,right.require,right.ensure	-
+pair/my_forall	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/my_forall	helper	ok	myForall,myForall	myForall.ensure,myForall.invariant,myForall.invariant,myForall.decreases,helperCase.require,helperCase.prove	ArrBounds,ArrBounds
+pair/my_forall_element	inline	ok	inlineCase	inlineCase.require,inlineCase.require,inlineCase.prove	ArrBounds
+pair/my_forall_element	helper	ok	myForall,myForall,helperCase	myForall.ensure,myForall.invariant,myForall.invariant,myForall.decreases,helperCase.require,helperCase.require,helperCase.prove	ArrBounds,ArrBounds,ArrBounds
+pair/my_forall_predicate	inline	ok	inlineCase	inlineCase.require,inlineCase.require,inlineCase.prove	ArrBounds
+pair/my_forall_predicate	helper	ok	myForall,myForall,helperCase	myForall.ensure,myForall.invariant,myForall.decreases,helperCase.require,helperCase.require,helperCase.prove	ArrBounds,ArrBounds,ArrBounds
+pair/negate	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/negate	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/negate_guard	inline	ok	-	inlineCase.prove	-
+pair/negate_guard	helper	ok	-	helperCase.prove	-
+pair/negative_and	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/negative_and	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/nested_ensure	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/nested_ensure	helper	ok	-	lt.ensure,helperCase.require,helperCase.prove	-
+pair/nested_let	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/nested_let	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/non_int	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/non_int	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/partial	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/partial	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/pipe	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/pipe	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/positive_ne	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/positive_ne	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/positive_or	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/positive_or	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/prove_let	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/prove_let	helper	ok	-	helperCase.require,helperCase.prove,helperCase.contract	-
+pair/prove_local	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/prove_local	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/prove_match_du	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/prove_match_du	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/prove_match_qualified	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/prove_match_qualified	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/qualified_value	inline	ok	-	inlineCase.prove	-
+pair/qualified_value	helper	ok	-	helperCase.prove	-
+pair/record	inline	ok	-	inlineCase.require,inlineCase.prove	RegionLifetime
+pair/record	helper	ok	-	helperCase.require,helperCase.prove	RegionLifetime
+pair/recursive	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/recursive	helper	ok	-	left.require,left.decreases,left.ensure,helperCase.require,helperCase.prove,helperCase.require,left.require,left.decreases,left.ensure	-
+pair/reject_alias	inline	CCS8483	9	9	ArrayBoundsUnsettled
+pair/reject_alias	helper	CCS8483	12	9	ArrayBoundsUnsettled
+pair/reject_callback	inline	CCS8483	8	9	ArrayBoundsUnsettled
+pair/reject_callback	helper	CCS8483	10	9	ArrayBoundsUnsettled
+pair/reject_chain	inline	CCS8483	6	5	ContractUnsettled
+pair/reject_chain	helper	CCS8483	8	5	ContractUnsettled
+pair/reject_closure	inline	CCS8483	10	5	ContractUnsettled
+pair/reject_closure	helper	CCS8482	13	5	ContractRefuted
+pair/reject_composite_shift	inline	CCS8483	9	5	ContractUnsettled
+pair/reject_composite_shift	helper	CCS8483	13	5	ContractUnsettled
+pair/reject_composite_write	inline	CCS8483	8	5	ContractUnsettled
+pair/reject_composite_write	helper	CCS8483	12	5	ContractUnsettled
+pair/reject_converse	inline	CCS8483	5	42	ArrayBoundsUnsettled
+pair/reject_converse	helper	CCS8483	9	46	ArrayBoundsUnsettled
+pair/reject_false_decreases	inline	CCS8487	6	5	DecreasesNotWellFounded
+pair/reject_false_decreases	helper	CCS8487	6	5	DecreasesNotWellFounded
+pair/reject_foreign	inline	CCS8480	8	14	ContractImpureExpression
+pair/reject_foreign	helper	CCS8480	10	14	ContractImpureExpression
+pair/reject_global	inline	CCS8483	9	9	ArrayBoundsUnsettled
+pair/reject_global	helper	CCS8483	11	9	ArrayBoundsUnsettled
+pair/reject_lt_converse	inline	CCS8482	6	5	ContractRefuted
+pair/reject_lt_converse	helper	CCS8482	8	5	ContractRefuted
+pair/reject_parameter	inline	CCS8480	9	14	ContractImpureExpression
+pair/reject_parameter	helper	CCS8480	11	14	ContractImpureExpression
+pair/reject_member_other	inline	CCS8483	6	5	ContractUnsettled
+pair/reject_member_other	helper	CCS8483	8	5	ContractUnsettled
+pair/reject_member_write	inline	CCS8483	7	5	ContractUnsettled
+pair/reject_member_write	helper	CCS8483	9	5	ContractUnsettled
+pair/reject_match_guard	inline	CCS8521	5	11	NonExhaustiveContiguousMatch
+pair/reject_match_guard	helper	CCS8521	5	11	NonExhaustiveContiguousMatch
+pair/reject_member_all	inline	CCS8483	6	5	ContractUnsettled
+pair/reject_member_all	helper	CCS8483	8	5	ContractUnsettled
+pair/reject_member_stronger	inline	CCS8483	6	5	ContractUnsettled
+pair/reject_member_stronger	helper	CCS8483	8	5	ContractUnsettled
+pair/reject_receiver	inline	CCS8483	11	11	ArrayBoundsUnsettled
+pair/reject_receiver	helper	CCS8483	13	11	ArrayBoundsUnsettled
+pair/reject_recursive	inline	CCS8486	7	14	LemmaNotTotal
+pair/reject_recursive	helper	CCS8486	9	14	LemmaNotTotal
+pair/reject_ref	inline	CCS8350	9	9	ArrayIndexBounds
+pair/reject_ref	helper	CCS8483	11	9	ArrayBoundsUnsettled
+pair/reject_shadow	inline	CCS8483	7	5	ContractFalsifiable
+pair/reject_shadow	helper	CCS8483	9	5	ContractFalsifiable
+pair/reject_stale_choice	inline	CCS8483	8	5	ContractUnsettled
+pair/reject_stale_choice	helper	CCS8483	10	5	ContractUnsettled
+pair/reject_wrap	inline	CCS8483	9	5	PreconditionUnsettled
+pair/reject_wrap	helper	CCS8483	11	5	PreconditionUnsettled
+pair/reject_wrong_store	inline	CCS8483	5	36	ArrayBoundsUnsettled
+pair/reject_wrong_store	helper	CCS8483	7	24	ArrayBoundsUnsettled
+pair/remainder	inline	ok	-	inlineCase.require,inlineCase.prove	DivNonZero
+pair/remainder	helper	ok	-	extract.require,helperCase.require,helperCase.prove,helperCase.require	DivNonZero
+pair/require_let	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/require_let	helper	ok	-	helperCase.require,helperCase.prove,helperCase.contract	-
+pair/require_local	inline	ok	-	inlineCase.require,inlineCase.require,inlineCase.prove	-
+pair/require_local	helper	ok	-	helperCase.require,helperCase.require,helperCase.prove	-
+pair/return_equality	inline	ok	-	inlineCase.ensure	-
+pair/return_equality	helper	ok	-	helperCase.ensure	-
+pair/return_match_bool	inline	ok	-	inlineCase.require,inlineCase.ensure	MatchExhaustive
+pair/return_match_bool	helper	ok	-	helperCase.require,helperCase.ensure	MatchExhaustive
+pair/return_match_cons	inline	ok	-	inlineCase.require,inlineCase.ensure	ArrBounds,ArrBounds
+pair/return_match_cons	helper	ok	-	helperCase.require,helperCase.ensure	ArrBounds,ArrBounds
+pair/return_match_enum	inline	ok	-	inlineCase.require,inlineCase.ensure	-
+pair/return_match_enum	helper	ok	-	helperCase.require,helperCase.ensure	-
+pair/return_match_guard	inline	ok	-	inlineCase.require,inlineCase.ensure	-
+pair/return_match_guard	helper	ok	-	helperCase.require,helperCase.ensure	-
+pair/return_match_int	inline	ok	-	inlineCase.require,inlineCase.ensure	-
+pair/return_match_int	helper	ok	-	helperCase.require,helperCase.ensure	-
+pair/reverse_pipe	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/reverse_pipe	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/shift_left	inline	ok	-	inlineCase.require,inlineCase.prove	BitwiseBounds
+pair/shift_left	helper	ok	-	extract.require,helperCase.require,helperCase.prove,helperCase.require	BitwiseBounds
+pair/shift_right	inline	ok	-	inlineCase.require,inlineCase.prove	BitwiseBounds
+pair/shift_right	helper	ok	-	extract.require,helperCase.require,helperCase.prove,helperCase.require	BitwiseBounds
+pair/short_circuit	inline	ok	-	inlineCase.prove	-
+pair/short_circuit	helper	ok	-	helperCase.prove	-
+pair/slice_length	inline	ok	inlineCase	inlineCase.require,inlineCase.prove	ArrBounds
+pair/slice_length	helper	ok	extract	extract.require,helperCase.require,helperCase.prove,helperCase.require	ArrBounds
+pair/snd	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/snd	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/soa	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/soa	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/stride_bounds	inline	ok	inlineCase	inlineCase.require,inlineCase.require	ArrBounds
+pair/stride_bounds	helper	ok	helperCase	helperCase.require,helperCase.require	ArrBounds
+pair/stride_compound	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/stride_compound	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/stride_derived	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/stride_derived	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/stride_field	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/stride_field	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/stride_helper	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/stride_helper	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/stride_literal	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/stride_literal	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/stride_named	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/stride_named	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/stride_symbolic	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/stride_symbolic	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/string_length	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/string_length	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/substitution	inline	ok	-	need.require,inlineCase.require,inlineCase.require	-
+pair/substitution	helper	ok	-	need.require,helperCase.require,helperCase.require	-
+pair/subtract	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/subtract	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/tuple	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/tuple	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/update	inline	ok	-	inlineCase.require,inlineCase.prove	RegionLifetime
+pair/update	helper	ok	-	helperCase.require,helperCase.prove	RegionLifetime
+pair/view_length	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/view_length	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/while	inline	ok	-	inlineCase.require,inlineCase.invariant,inlineCase.decreases,inlineCase.prove	-
+pair/while	helper	ok	-	count.require,count.ensure,count.invariant,count.decreases,helperCase.require,helperCase.prove,helperCase.require	-
+pair/xor	inline	ok	-	inlineCase.prove	-
+pair/xor	helper	ok	-	helperCase.prove	-
+pair/zero_arg	inline	ok	-	inlineCase.prove	-
+pair/zero_arg	helper	ok	-	width.ensure,helperCase.prove	-
+pair/lt_le_ne	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/lt_le_ne	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/lt_ne_le	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/lt_ne_le	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/lt_le_not_eq	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/lt_le_not_eq	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/shift_exact	inline	ok	-	inlineCase.require,inlineCase.prove	BitwiseBounds
+pair/shift_exact	helper	ok	-	extract.require,helperCase.require,helperCase.prove,helperCase.require	BitwiseBounds
+pair/reject_shift_overflow	inline	CCS8483	7	5	ContractUnsettled
+pair/reject_shift_overflow	helper	CCS8483	11	5	ContractUnsettled
+reject_scientific_small	CCS8482	5	5	ContractRefuted
+reject_scientific_scaled	CCS8482	5	5	ContractRefuted
+scientific_small	ok	-	test.prove	-
+scientific_scaled	ok	-	test.prove	-
+reject_rounded_gt	CCS8482	5	5	ContractRefuted
+rounded_eq	ok	-	test.prove	-
+reject_constant_ne	CCS8482	5	5	ContractRefuted
+constant_eq	ok	-	test.prove	-
+reject_shift_actual	CCS8483	10	5	PreconditionUnsettled
+reject_shift_direct	CCS8483	5	5	ContractUnsettled
+reject_shift_min	CCS8483	5	5	ContractUnsettled
+reject_shift_sign	CCS8483	5	5	ContractUnsettled
+reject_shift_params	CCS8483	6	5	ContractUnsettled
+reject_shift_extract	CCS8483	10	5	ContractUnsettled
+reject_shift_wide	reject	5	-	-
+shift_signed	ok	-	test.prove,test.prove,test.prove	-
+reject_power_equal_gt	CCS8482	5	5	ContractRefuted
+reject_power_positive	CCS8482	5	5	ContractRefuted
+reject_power_subnormal	CCS8482	5	5	ContractRefuted
+power_rounded	ok	-	test.prove,test.prove,test.prove,test.prove	-
+power_exact	ok	-	test.prove,test.prove,test.prove,test.prove,test.prove	-
+symbolic_empty_slice	ok	window,required,mixed,aliases	required.require,mixed.require,aliases.require	-
+pair/affine_guard_permutation	inline	ok	inlineCase,inlineCase,inlineCase	inlineCase.require	ArrBounds*3
+pair/affine_guard_permutation	helper	ok	helperCase	helperCase.require	ArrBounds
+pair/reject_affine_guard_permutation	inline	CCS8483	6	30	ArrayBoundsUnsettled
+pair/reject_affine_guard_permutation	helper	CCS8483	8	37	ArrayBoundsUnsettled
+pair/observed_sum_commuted	inline	ok	inlineCase	-	ArrBounds
+pair/observed_sum_commuted	helper	ok	helperCase	-	ArrBounds
+pair/reject_observed_sum_commuted	inline	CCS8483	8	9	ArrayBoundsUnsettled
+pair/reject_observed_sum_commuted	helper	CCS8483	10	9	ArrayBoundsUnsettled
+pair/affine_association	inline	ok	inlineCase	inlineCase.require	ArrBounds
+pair/affine_association	helper	ok	helperCase	helperCase.require	ArrBounds
+pair/reject_affine_association	inline	CCS8483	7	5	ContractUnsettled
+pair/reject_affine_association	helper	CCS8483	9	5	ContractUnsettled
+pair/named_stride_helper	inline	ok	inlineCase	inlineCase.require	ArrBounds
+pair/named_stride_helper	helper	ok	helperCase,helperCase	helperCase.require	ArrBounds*2
+pair/reject_named_stride_helper	inline	CCS8483	6	5	ArrayBoundsUnsettled
+pair/reject_named_stride_helper	helper	CCS8483	9	5	ArrayBoundsUnsettled
+pair/guarded_alloc_choice	inline	ok	inlineCase	-	ArrBounds,RangeBounds,RegionLifetime
+pair/guarded_alloc_choice	helper	ok	helperCase	-	ArrBounds,RangeBounds,RegionLifetime
+pair/reject_guarded_alloc_choice	inline	CCS8483	6	5	ArrayBoundsUnsettled
+pair/reject_guarded_alloc_choice	helper	CCS8483	10	5	ArrayBoundsUnsettled
+pair/slice_scaled_commuted	inline	ok	inlineCase	inlineCase.require	ArrBounds
+pair/slice_scaled_commuted	helper	ok	helperCase	helperCase.require	ArrBounds
+pair/reject_slice_scaled_commuted	inline	CCS8483	6	7	SliceBoundsUnsettled
+pair/reject_slice_scaled_commuted	helper	CCS8483	8	7	SliceBoundsUnsettled
+pair/nested_extent_alias	inline	ok	inlineCase	-	ArrBounds
+pair/nested_extent_alias	helper	ok	helperCase	-	ArrBounds
+pair/reject_nested_extent_alias	inline	CCS8483	13	27	ArrayBoundsUnsettled
+pair/reject_nested_extent_alias	helper	CCS8483	16	27	ArrayBoundsUnsettled
+pair/arithmetic_actual_snapshot	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/arithmetic_actual_snapshot	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/reject_arithmetic_actual_snapshot	inline	CCS8483	15	5	ContractUnsettled
+pair/reject_arithmetic_actual_snapshot	helper	CCS8483	15	5	ContractUnsettled
+pair/arena_affine_helper	inline	ok	-	inlineCase.require	RangeBounds*2,ArenaCapacity
+pair/arena_affine_helper	helper	ok	-	capacity.require,capacity.ensure,helperCase.require,helperCase.require	RangeBounds*2,ArenaCapacity
+pair/reject_arena_affine_helper	inline	CCS8483	7	35	ArenaCapacityUnsettled
+pair/reject_arena_affine_helper	helper	CCS8483	12	35	ArenaCapacityUnsettled
+pair/counter_guard_helper	inline	ok	-	inlineCase.require,inlineCase.invariant,reversedCase.require,reversedCase.invariant	-
+pair/counter_guard_helper	helper	ok	-	helperCase.require,helperCase.invariant	-
+pair/reject_counter_guard_helper	inline	CCS8483	8	9	InvariantUnsettled
+pair/reject_counter_guard_helper	helper	CCS8483	10	9	InvariantUnsettled
+pair/loop_step_equivalence	inline	ok	-	inlineCase.require,inlineCase.decreases,commuted.require,commuted.decreases,subtracted.require,subtracted.decreases	-
+pair/loop_step_equivalence	helper	ok	-	helperCase.require,helperCase.decreases	-
+pair/reject_loop_step_equivalence	inline	CCS8487	8	9	DecreasesNotWellFounded
+pair/reject_loop_step_equivalence	helper	CCS8487	10	9	DecreasesNotWellFounded
+pair/relational_loop_guard	inline	ok	-	alignedInline.require,alignedInline.trace,alignedInline.relational_eq	-
+pair/relational_loop_guard	helper	ok	-	alignedHelper.require,alignedHelper.trace,alignedHelper.relational_eq	-
+pair/reject_relational_loop_guard	inline	CCS8482	24	18	ContractRefuted
+pair/reject_relational_loop_guard	helper	CCS8482	26	18	ContractRefuted
+pair/reject_loop_stale	inline	CCS8483	10	5	ContractUnsettled
+pair/reject_loop_stale	helper	CCS8483	10	5	ContractUnsettled
+pair/reject_loop_conditional	inline	CCS8483	10	5	ContractUnsettled
+pair/reject_loop_conditional	helper	CCS8483	10	5	ContractUnsettled
+pair/reject_loop_overflow	inline	CCS8483	10	5	ContractUnsettled
+pair/reject_loop_overflow	helper	CCS8483	10	5	ContractUnsettled
+pair/loop_before_write	inline	ok	-	inlineCase.prove	-
+pair/loop_before_write	helper	ok	-	run.prove	-
+pair/reject_loop_intermediate	inline	CCS8483	10	5	ContractUnsettled
+pair/reject_loop_intermediate	helper	CCS8483	10	5	ContractUnsettled
+pair/relational_tail	inline	ok	-	alignedInline.require,alignedInline.trace,alignedInline.relational_eq	-
+pair/relational_tail	helper	ok	-	alignedHelper.require,alignedHelper.trace,alignedHelper.relational_eq	-
+pair/reject_relational_tail_skip	inline	CCS8483	27	18	ContractUnsettled
+pair/reject_relational_tail_skip	helper	CCS8483	29	18	ContractUnsettled
+pair/reject_relational_tail_delta	inline	CCS8483	27	18	ContractUnsettled
+pair/reject_relational_tail_delta	helper	CCS8483	29	18	ContractUnsettled
+pair/reject_relational_tail_missing	inline	CCS8483	27	14	ContractUnsettled
+pair/reject_relational_tail_missing	helper	CCS8483	29	14	ContractUnsettled
+pair/return_definition_orientations	inline	ok	-	inlineCase.ensure	-
+pair/return_definition_orientations	helper	ok	-	helperCase.ensure	-
+pair/return_boolean_complement	inline	ok	-	inlineCase.ensure	-
+pair/return_boolean_complement	helper	ok	-	helperCase.ensure	-
+pair/return_conjunct_definition	inline	ok	-	inlineCase.require,inlineCase.ensure	-
+pair/return_conjunct_definition	helper	ok	-	helperCase.require,helperCase.ensure	-
+pair/boolean_signed_dag	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/boolean_signed_dag	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/guarded_definedness_order	inline	ok	-	inlineCase.require	DivNonZero
+pair/guarded_definedness_order	helper	ok	-	helperCase.require	DivNonZero
+pair/quantified_alpha	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/quantified_alpha	helper	ok	-	helperCase.require,helperCase.contract,helperCase.prove	-
+pair/quantified_negative_stride	inline	ok	inlineCase,inlineCase	inlineCase.require,inlineCase.require,inlineCase.prove	DivNonZero,ArrBounds*2
+pair/quantified_multi_trigger	inline	ok	inlineCase,inlineCase,inlineCase,inlineCase	inlineCase.require,inlineCase.require,inlineCase.prove	ArrBounds*4
+pair/quantified_multi_trigger	helper	ok	helperCase,helperCase,helperCase,helperCase	helperCase.require,helperCase.require,helperCase.prove	ArrBounds*4
+pair/ensure_chain_helper	inline	ok	-	first.require,first.ensure,inlineCase.require,inlineCase.require,inlineCase.prove	-
+pair/ensure_chain_helper	helper	ok	-	first.require,first.ensure,second.require,second.require,second.ensure,helperCase.require,helperCase.require,helperCase.prove	-
+pair/guarded_hof_exit	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/branch_exit_scope	inline	ok	-	inlineCase.ensure,inlineCase.ensure	-
+pair/branch_exit_scope	helper	ok	-	helperCase.ensure,helperCase.ensure	-
+pair/reject_return_definition_orientations	inline	CCS8483	10	5	ContractUnsettled
+pair/reject_return_definition_orientations	helper	CCS8483	12	5	ContractUnsettled
+pair/reject_return_boolean_complement	inline	CCS8482	5	5	PostconditionRefuted
+pair/reject_return_boolean_complement	helper	CCS8482	7	5	PostconditionRefuted
+pair/reject_return_conjunct_definition	inline	CCS8482	6	5	PostconditionRefuted
+pair/reject_return_conjunct_definition	helper	CCS8482	8	5	PostconditionRefuted
+pair/reject_boolean_signed_dag	inline	CCS8482	6	5	ContractRefuted
+pair/reject_boolean_signed_dag	helper	CCS8482	8	5	ContractRefuted
+pair/reject_guarded_definedness_order	inline	CCS8481	5	14	ContractUndefinedOperation
+pair/reject_guarded_definedness_order	helper	CCS8481	7	14	ContractUndefinedOperation
+pair/reject_quantified_alpha	inline	CCS8483	6	5	ContractUnsettled
+pair/reject_quantified_alpha	helper	CCS8483	8	5	ContractUnsettled
+pair/reject_quantified_shifted_index	inline	CCS8483	7	5	ContractUnsettled
+pair/reject_quantified_negative_stride	inline	CCS8483	7	5	ContractUnsettled
+pair/reject_quantified_empty_alias	inline	CCS8482	7	5	ContractRefuted
+pair/reject_quantified_empty_alias	helper	CCS8483	9	5	ContractUnsettled
+pair/reject_quantified_multi_trigger	inline	CCS8483	7	5	ContractUnsettled
+pair/reject_quantified_multi_trigger	helper	CCS8483	9	5	ContractUnsettled
+pair/reject_ensure_chain_helper	inline	CCS8482	11	13	PreconditionRefuted
+pair/reject_ensure_chain_helper	helper	CCS8482	16	13	PreconditionRefuted
+pair/reject_guarded_hof_exit	inline	CCS8480	12	28	ContractImpureExpression
+pair/reject_guarded_hof_exit	helper	CCS8480	12	18	ContractImpureExpression
+pair/reject_branch_exit_scope	inline	CCS8483	5	5	PostconditionUnsettled
+pair/reject_branch_exit_scope	helper	CCS8483	7	5	PostconditionUnsettled
+pair/quantified_shifted_index	inline	ok	inlineCase,inlineCase	inlineCase.require,inlineCase.require,inlineCase.prove	ArrBounds*2
+pair/quantified_empty_alias	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/quantified_shifted_index	helper	ok	helperCase,helperCase	helperCase.require,helperCase.require,helperCase.prove	ArrBounds*2
+pair/quantified_empty_alias	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/quantified_negative_stride	helper	ok	helperCase,helperCase	helperCase.require,helperCase.require,helperCase.prove	DivNonZero,ArrBounds*2
+pair/guarded_hof_exit	helper	ok	-	helperCase.require,helperCase.prove,helperCase.prove	-
+pair/reject_quantified_shifted_index	helper	CCS8483	9	5	ContractUnsettled
+pair/reject_quantified_negative_stride	helper	CCS8483	9	5	ContractUnsettled
+pair/poly_distributive_helper	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/poly_distributive_helper	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/poly_factor_order	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/poly_factor_order	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/poly_groebner_helper	inline	ok	-	inlineCase.require,inlineCase.require,inlineCase.prove	-
+pair/poly_groebner_helper	helper	ok	-	helperCase.require,helperCase.require,helperCase.prove	-
+pair/mod_operand_order	inline	ok	-	inlineCase.require,inlineCase.prove	DivNonZero
+pair/mod_operand_order	helper	ok	-	helperCase.require,helperCase.prove	DivNonZero
+pair/signed_remainder	inline	ok	-	inlineCase.require,inlineCase.prove	DivNonZero
+pair/signed_remainder	helper	ok	-	helperCase.require,helperCase.prove	DivNonZero
+pair/mask_helper	inline	ok	-	inlineCase.prove	-
+pair/mask_helper	helper	ok	-	helperCase.prove	-
+pair/shift_boundary	inline	ok	-	inlineCase.require,inlineCase.prove	BitwiseBounds*2
+pair/shift_boundary	helper	ok	-	shift.require,helperCase.require,helperCase.require,helperCase.require,helperCase.prove	BitwiseBounds
+pair/rounded_operation_order	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/rounded_operation_order	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/relational_matrix_helper	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/relational_matrix_helper	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/relational_reduction_helper	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/relational_reduction_helper	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/relational_align_alpha	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/relational_align_alpha	helper	ok	-	helperCase.require,helperCase.prove	-
+pair/rewrite_template_multiplicity	inline	ok	-	inlineCase.require,inlineCase.prove	-
+pair/rewrite_template_multiplicity	helper	ok	-	twice_rule.ensure,helperCase.require,helperCase.prove	-
+pair/reject_poly_distributive_helper	inline	CCS8483	6	5	ContractFalsifiable
+pair/reject_poly_distributive_helper	helper	CCS8483	8	5	ContractFalsifiable
+pair/reject_poly_factor_order	inline	CCS8483	6	5	ContractFalsifiable
+pair/reject_poly_factor_order	helper	CCS8483	8	5	ContractFalsifiable
+pair/reject_poly_groebner_helper	inline	CCS8483	7	5	ContractUnsettled
+pair/reject_poly_groebner_helper	helper	CCS8483	9	5	ContractUnsettled
+pair/reject_mod_operand_order	inline	CCS8350	6	6	DivisorNonZero
+pair/reject_mod_operand_order	helper	CCS8350	8	6	DivisorNonZero
+pair/reject_signed_remainder	inline	CCS8482	6	5	ContractRefuted
+pair/reject_signed_remainder	helper	CCS8482	8	5	ContractRefuted
+pair/reject_mask_helper	inline	CCS8483	8	5	ContractUnsettled
+pair/reject_mask_helper	helper	CCS8483	10	5	ContractUnsettled
+pair/reject_shift_boundary	inline	CCS8350	7	22	BitwiseBounds
+pair/reject_shift_boundary	helper	CCS8482	11	16	PreconditionRefuted
+pair/reject_rounded_operation_order	inline	CCS8483	6	5	ContractUnsettled
+pair/reject_rounded_operation_order	helper	CCS8483	8	5	ContractUnsettled
+pair/reject_relational_matrix_helper	inline	CCS8483	6	5	ContractFalsifiable
+pair/reject_relational_matrix_helper	helper	CCS8483	8	5	ContractFalsifiable
+pair/reject_relational_reduction_helper	inline	CCS8483	7	5	ContractUnsettled
+pair/reject_relational_reduction_helper	helper	CCS8483	9	5	ContractUnsettled
+pair/reject_relational_align_alpha	inline	CCS8482	6	5	ContractRefuted
+pair/reject_relational_align_alpha	helper	CCS8482	8	5	ContractRefuted
+pair/reject_rewrite_template_multiplicity	inline	CCS8483	6	5	ContractUnsettled
+pair/reject_rewrite_template_multiplicity	helper	CCS8483	12	5	ContractUnsettled
+pair/memo_actuals	inline	ok	-	inlineCase.prove,inlineCase.prove	-
+pair/memo_actuals	helper	ok	-	helperCase.contract,helperCase.prove,helperCase.contract,helperCase.prove	-
+pair/memo_erasure	inline	ok	-	inlineCase.require,inlineCase.prove,inlineCase.prove	-
+pair/memo_erasure	helper	ok	-	helperCase.require,helperCase.prove,helperCase.prove	-
+pair/memo_sibling	inline	ok	-	inlineCase.require,inlineCase.prove,inlineCase.prove	-
+pair/memo_sibling	helper	ok	-	helperCase.require,helperCase.prove,helperCase.prove	-
+pair/reject_memo_actuals	inline	CCS8482	6	5	ContractRefuted
+pair/reject_memo_actuals	helper	CCS8482	8	5	ContractRefuted
+pair/reject_memo_conditional_field	inline	CCS8483	10	5	ContractUnsettled
+pair/reject_memo_conditional_field	helper	CCS8483	12	5	ContractUnsettled
+pair/reject_memo_conditional_local	inline	CCS8483	8	5	ContractUnsettled
+pair/reject_memo_conditional_local	helper	CCS8483	10	5	ContractUnsettled
+pair/reject_memo_erasure	inline	CCS8483	8	5	ContractUnsettled
+pair/reject_memo_erasure	helper	CCS8483	10	5	ContractUnsettled
+pair/reject_memo_field	inline	CCS8482	10	5	ContractRefuted
+pair/reject_memo_field	helper	CCS8482	12	5	ContractRefuted
+pair/reject_memo_local	inline	CCS8482	8	5	ContractRefuted
+pair/reject_memo_local	helper	CCS8482	10	5	ContractRefuted
+pair/reject_memo_sibling	inline	CCS8483	12	9	ContractUnsettled
+pair/reject_memo_sibling	helper	CCS8483	14	9	ContractUnsettled
+pair/memo_field	inline	ok	-	inlineCase.prove,inlineCase.prove	RegionLifetime
+pair/memo_field	helper	ok	-	helperCase.contract,helperCase.prove,helperCase.contract,helperCase.prove	RegionLifetime
+pair/memo_local	inline	ok	-	inlineCase.prove,inlineCase.prove	-
+pair/memo_local	helper	ok	-	helperCase.contract,helperCase.prove,helperCase.contract,helperCase.prove	-

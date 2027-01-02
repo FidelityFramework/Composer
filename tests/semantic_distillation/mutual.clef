@@ -1,0 +1,11 @@
+/// @spec-test: rule.recursive.decreases-in-contract@0037
+module Fixture
+
+let rec left (i: int) : bool = right i
+and right (i: int) : bool = left i
+
+let bad (i: int) : int =
+    require (left i)
+    i
+
+let main () : int = 0

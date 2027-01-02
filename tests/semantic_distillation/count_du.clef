@@ -1,0 +1,12 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Store = { Du: int array; DuCnt: int } invariant (0 <= DuCnt && DuCnt <= Du.Length)
+
+let occupied (t: Store) (i: int) : bool =
+    0 <= i && i < t.DuCnt
+
+let read (t: Store) (i: int) : int =
+    if occupied t i then t.Du.[i] else 0
+
+let main () : int = 0

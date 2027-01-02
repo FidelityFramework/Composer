@@ -87,6 +87,10 @@ if ($EmergencyPreliminaryBootstrap) {
     Write-Host "Next step 2 (full verified bootstrap): & '$PSCommandPath' -ClefExe '$prelimOut' -VerifyFixedPoint -Install" -ForegroundColor Cyan
     exit 0
 }
+if ($VerifyFixedPoint -or $Install -or $CheckOnly) {
+    & dotnet fsi --nologo --exec (Join-Path $PSScriptRoot 'tests/check_semantic_distillation_retirement.fsx')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 if ($CheckOnly) {
     & $ClefExe compile $fidproj --check-only
     exit $LASTEXITCODE

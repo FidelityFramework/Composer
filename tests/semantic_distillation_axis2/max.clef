@@ -1,0 +1,18 @@
+/// @spec-test: rule.prove.obligation@0039
+module Fixture
+
+let inlineCase (x: int) (y: int) : int =
+    let value = max x y
+    prove (value >= x && value >= y)
+    0
+
+// Extracted
+let extract (x: int) (y: int) : int =
+    max x y
+
+let helperCase (x: int) (y: int) : int =
+    let value = extract x y
+    prove (value >= x && value >= y)
+    0
+
+let main () : int = 0

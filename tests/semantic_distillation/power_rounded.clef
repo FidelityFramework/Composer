@@ -1,0 +1,11 @@
+/// @spec-test: rule.prove.obligation@0039, rule.real-constant.value@0107
+module Fixture
+
+let test () : int =
+    prove (1e-100 ** 5 = 1e-500)
+    prove (1e-500 = 0.0)
+    prove (0.5 ** 1075 = 0.0)
+    prove (5e-324 ** 1 > 0.0)
+    0
+
+let main () : int = 0

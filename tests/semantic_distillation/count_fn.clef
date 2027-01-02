@@ -1,0 +1,12 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Store = { Fn: int array; FnCnt: int } invariant (0 <= FnCnt && FnCnt <= Fn.Length)
+
+let occupied (t: Store) (i: int) : bool =
+    0 <= i && i < t.FnCnt
+
+let read (t: Store) (i: int) : int =
+    if occupied t i then t.Fn.[i] else 0
+
+let main () : int = 0

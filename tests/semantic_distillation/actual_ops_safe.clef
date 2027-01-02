@@ -1,0 +1,20 @@
+/// @spec-test: rule.require.obligation@0038, rule.division.required@0044, rule.remainder.integer-value@0044, rule.shift.required@0050
+module Fixture
+
+let need (x: int) : int =
+    require (0 <= x && x <= 15)
+    x
+
+let divide (i: int) : int =
+    require (-100 <= i && i <= 100)
+    need ((i / -1) &&& 15)
+
+let modulo (i: int) : int =
+    require (-100 <= i && i <= 100)
+    need ((i % -1) &&& 15)
+
+let shift (s: int) : int =
+    require (0 <= s && s < 4)
+    need (1 <<< s)
+
+let main () : int = 0

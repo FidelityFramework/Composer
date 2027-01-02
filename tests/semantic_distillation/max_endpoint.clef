@@ -1,0 +1,10 @@
+/// @spec-test: rule.require.obligation@0038, rule.slice.demand@0067, rule.prove.obligation@0039
+module Fixture
+
+let p (i: int) : bool = i < 9223372036854775807
+
+let witness () : int =
+    prove (not (for i in 9223372036854775807 .. 9223372036854775807 -> p i))
+    0
+
+let main () : int = 0

@@ -1,0 +1,21 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039
+module Fixture
+
+let inlineCase (x: int) (y: int) : int =
+    require (0 <= x && x <= 100 && 0 <= y && y <= 100)
+    let left = x + 1
+    let right = y + 2
+    let total = left + right
+    prove (total = x + y + 3)
+    total
+
+// Extracted
+let add (left: int) (right: int) : int = left + right
+
+let helperCase (x: int) (y: int) : int =
+    require (0 <= x && x <= 100 && 0 <= y && y <= 100)
+    let total = add (x + 1) (y + 2)
+    prove (total = x + y + 3)
+    total
+
+let main () : int = 0

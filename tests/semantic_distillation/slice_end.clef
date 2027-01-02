@@ -1,0 +1,11 @@
+/// @spec-test: rule.slice.required@0067, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let sliceFits (off: int) (count: int) (n: int) : bool =
+    off >= 0 && count >= 0 && off <= n && count <= n - off
+
+let window (a: int array) (off: int) (count: int) : int =
+    require (0 <= off && off <= 100 && 0 < count && count <= 100)
+    if sliceFits off count a.Length then a.[off..off + count - 1].Length else 0
+
+let main () : int = 0

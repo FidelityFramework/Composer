@@ -1,0 +1,17 @@
+/// @spec-test: rule.require.premise@0038, rule.recursive.decreases-in-contract@0037
+module Fixture
+
+let rec forever (x: int) : bool = forever x
+
+let inlineCase (x: int) : int =
+    require (forever x)
+    0
+
+// Extracted
+let spin (x: int) : bool = forever x
+
+let helperCase (x: int) : int =
+    require (spin x)
+    0
+
+let main () : int = 0

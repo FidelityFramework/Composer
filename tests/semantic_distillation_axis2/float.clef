@@ -1,0 +1,20 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+let inlineCase (x: float) : int =
+    require (x = 1.5)
+    let value = x + 0.5
+    prove (value = 2.0)
+    0
+
+// Extracted
+let extract (x: float) : float =
+    x + 0.5
+
+let helperCase (x: float) : int =
+    require (x = 1.5)
+    let value = extract x
+    prove (value = 2.0)
+    0
+
+let main () : int = 0

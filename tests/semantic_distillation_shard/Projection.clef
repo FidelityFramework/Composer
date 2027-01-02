@@ -1,0 +1,15 @@
+/// @spec-test: rule.saturation.dependencies@0239, rule.saturation.identity@0239
+module Projection
+type Block = { Items: int array }
+type Other = { Data: int array }
+let readA (r: Block) (i: int) (t: Other) : int = r.Items.[i]
+let readB (r: Block) (i: int) (t: Other) : int = r.Items.[i]
+let rec f (r: Block) (i: int) (t: Other) : int =
+    if i >= 0 && i < r.Items.Length then f r i t else 0
+let rec g (r: Block) (i: int) (t: Other) : int =
+    if i >= 0 && i < r.Items.Length then g r i t else 0
+let sumA (r: Block) (i: int) (t: Other) (n: int) : int =
+    if n = 2 then r.Items.[i + 1] else 0
+let sumB (r: Block) (i: int) (t: Other) (n: int) : int =
+    if n = 2 then r.Items.[i + 1] else 0
+let main () : int = 0

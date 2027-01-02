@@ -1,0 +1,21 @@
+/// @spec-test: rule.saturation.revision@0239, rule.saturation.dependencies@0239
+module ProjectionWriter
+
+open Composer.Hosting.HostPlatform
+open PHG.PhgSoaLayout
+open PHG.PhgForm
+
+// Use the production writer so each test reaches dependency validation.
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length <> 2 then 1
+    else
+        let count : int array = Array.zeroCreate 1
+        let words = readFileI64Words argv.[0] count
+        if words.Length <= FREEZE_DIGEST_WORDS then 2
+        else
+            let payload = words.Length - FREEZE_DIGEST_WORDS
+            let digest : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+            phgDigest256Words words 0 payload digest
+            Array.blit digest 0 words payload FREEZE_DIGEST_WORDS
+            writeFileI64Words argv.[1] words words.Length

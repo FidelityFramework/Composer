@@ -1,0 +1,19 @@
+/// @spec-test: rule.require.premise@0038, rule.decreases.smaller@0038
+module Fixture
+
+let rec forever (x: int) : bool =
+    decreases 1
+    forever x
+
+let inlineCase (x: int) : int =
+    require (forever x)
+    0
+
+// Extracted
+let spin (x: int) : bool = forever x
+
+let helperCase (x: int) : int =
+    require (spin x)
+    0
+
+let main () : int = 0

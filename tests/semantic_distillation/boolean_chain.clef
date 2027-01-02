@@ -1,0 +1,9 @@
+/// @spec-test: rule.not.value@0080, rule.saturation.unbounded@0239, rule.prove.obligation@0039
+module Fixture
+
+let invert (x: int) : int =
+    require (x > 0)
+    prove (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (x > 0)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+    x
+
+let main () : int = 0

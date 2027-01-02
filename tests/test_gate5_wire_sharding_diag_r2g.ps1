@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$ClefExe = "C:\Users\shaya\AppData\Local\Clef\bin\clef.exe"
 )
 $ErrorActionPreference = "Continue"
@@ -183,7 +183,7 @@ let runG5_1 () : bool =
     let sp2 = liveCertPushSitePrem ledger rh2a
     let _ = liveCertPushSitePrem ledger rh2b
     let ph2 = pkHashPremSlice 20 ledger.SitePremPool sp2 2
-    let c2 = safeCommit cb CFAM_LINEAR_CUT 0 2 20 0 CGOAL_OBLIGATION ph2 g2 pOff2 2 i32_2 (certTopI32 cb - i32_2) i64_2 (certTopI64 cb - i64_2) 0 0
+    let c2 = safeCommit cb CFAM_LINEAR_CUT 0 2 20 0 CGOAL_OBLIGATION ph2 g2 pOff2 2 i32_2 (certTopI32 cb - i32_2) i64_2 (pOff2 - i64_2) 0 0
     recBind c2 sp2 2
     // Family 3: CFAM_LINEAR_OCTAGON
     let g3 = certComputeGoalHash CGOAL_OBLIGATION 3 30 1 0
@@ -217,7 +217,7 @@ let runG5_1 () : bool =
     let c6 = pkEmitBoundBits ledger 6 60 0 CGOAL_OBLIGATION g6 CBITS_SHIFT_SAFE 0 0 31 64 0 premOut
     recBind c6 premOut.[1] premOut.[2]
     // Family 7: CFAM_SEQ
-    let g7 = certComputeGoalHash CGOAL_OBLIGATION 7 70 1 0
+    let g7 = certComputeGoalHash CGOAL_OBLIGATION 7 70 (int ObligationKind.ArrBounds) 0
     let c7 = pkEmitBoundSeq ledger 7 70 0 CGOAL_OBLIGATION g7 CSEQ_SLICE_LEN 16 2 10 8 premOut
     recBind c7 premOut.[1] premOut.[2]
     // Family 8: CFAM_MEASURES
@@ -290,10 +290,13 @@ let runG5_1 () : bool =
             let _ = certPushI64 cb 512; let _ = certPushI64 cb 16; let _ = certPushI64 cb 1; let _ = certPushI64 cb 0
             ()
         let pOff = certTopI64 cb
-        let _ = certPushI64 cb (certMix64 1601 needId)
-        let sp = liveCertPushSitePrem ledger (certMix64 1601 needId)
+        let leaf =
+            if fmt = CREAL_FMT_IEEE64 then certMix64 (certMix64 (certMix64 1 1000000) 2000000) (certMix64 3000000 4000000)
+            else certMix64 1601 needId
+        let _ = certPushI64 cb leaf
+        let sp = liveCertPushSitePrem ledger leaf
         let ph = pkHashPremSlice site ledger.SitePremPool sp 1
-        let ciR = safeCommit cb CFAM_FLOAT_RELATIONAL CFLOAT_ENVELOPE needId site 0 CGOAL_OBLIGATION ph gR pOff 1 i32Off (certTopI32 cb - i32Off) i64Off (certTopI64 cb - i64Off) 0 0
+        let ciR = safeCommit cb CFAM_FLOAT_RELATIONAL CFLOAT_ENVELOPE needId site 0 CGOAL_OBLIGATION ph gR pOff 1 i32Off (certTopI32 cb - i32Off) i64Off (pOff - i64Off) 0 0
         recBind ciR sp 1
         ciR
 
@@ -314,10 +317,14 @@ let runG5_1 () : bool =
     let ph17 = pkHashPremSlice 170 ledger.SitePremPool sp17 1
     let c17 = safeCommit cb CFAM_STAR_HUB_BRIDGE BEV_LIN_TO_EG_EQ 21 170 0 CGOAL_OBLIGATION ph17 g17 pOff17 1 i32_17 (certTopI32 cb - i32_17) i64_17 (certTopI64 cb - i64_17) 0 0
     recBind c17 sp17 1
-    // Family 18: CFAM_SEQUENT_DAG (referencing c1!)
+    // Family 18: the child must prove this exact sequent at its original site.
     let g18 = certComputeGoalHash CGOAL_CONTRACT 22 180 1 180
     let c1PremH = if c1 >= 0 && c1 < cb.CertPremiseHash.Length then cb.CertPremiseHash.[c1] else 0
-    let c18 = pkEmitBoundSequentChild ledger 22 180 0 CGOAL_CONTRACT g18 CDAG_HDR_PLAIN c1 c1PremH premOut
+    if pkEmitBoundSequentChild ledger 22 180 0 CGOAL_CONTRACT g18 CDAG_HDR_PLAIN c1 c1PremH premOut >= 0 then ok <- false
+    let child = pkEmitBoundFarkasGap ledger 22 180 0 CGOAL_CONTRACT g18 0 0 1 premOut
+    recBind child premOut.[1] premOut.[2]
+    let childPrem = premOut.[0]
+    let c18 = pkEmitBoundSequentChild ledger 22 180 0 CGOAL_CONTRACT g18 CDAG_HDR_PLAIN child childPrem premOut
     recBind c18 premOut.[1] premOut.[2]
 
     if c1 < 0 || c2 < 0 || c3 < 0 || c4 < 0 || c5 < 0 || c6 < 0 || c7 < 0 || c8 < 0 || c9 < 0 || c10 < 0 || c11 < 0 || c12 < 0 || c13 < 0 || c14 < 0 || c15 < 0 || c16a < 0 || c16b < 0 || c16c < 0 || c16d < 0 || c16e < 0 || c17 < 0 || c18 < 0 then
@@ -413,8 +420,7 @@ let runG5_1 () : bool =
             let k4 : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
             phgSameObligationKey256 unitD2 1 p1 0 2 linA 999 k4
             if phgDigest256Eq k1 0 k4 0 then ok <- false
-            // 1f. `certBufCloneInPlace` + `certRebindSequentGoal` preserves `certVerifyBoundOne` across shard row rebasing!
-            let dstCb = dstCbBox.[0]
+            // 1f. A shard may relocate a dense row only if its site and goal are unchanged.
             let dstSp = dstSpBox.[0]
             let c18NewGoal = certComputeGoalHash CGOAL_CONTRACT 999 180 1 180
             let cloned18 = certBufCloneInPlace dstCbBox c18
@@ -422,8 +428,8 @@ let runG5_1 () : bool =
             if cloned18 < 0 || cloned18 >= dstCb2.CertPremiseHash.Length || cloned18 >= dstCb2.CertPremiseOff.Length || cloned18 >= dstCb2.CertPremiseLen.Length || c18 < 0 || c18 >= dstCb2.CertPremiseHash.Length || c18 >= spOffs.Length || c18 >= spLens.Length then
                 ok <- false
             else
-                certRebindSequentGoal dstCb2 cloned18 g18 c18NewGoal
-                let _ = certBindRow dstCb2 cloned18 999 180 0 CGOAL_CONTRACT dstCb2.CertPremiseHash.[cloned18] c18NewGoal dstCb2.CertPremiseOff.[cloned18].Idx dstCb2.CertPremiseLen.[cloned18].Idx
+                if certRelocateRow dstCb2 cloned18 22 999 180 CGOAL_CONTRACT (c18NewGoal ^^^ 1) then ok <- false
+                if not (certRelocateRow dstCb2 cloned18 22 999 180 CGOAL_CONTRACT c18NewGoal) then ok <- false
                 if certVerifyBoundOne dstCb2 dstCb2.Scratch cloned18 999 180 dstCb2.CertPremiseHash.[cloned18] c18NewGoal dstSp spOffs.[c18] spLens.[c18] <> CERT_VERDICT_ACCEPTED then
                     ok <- false
                 // Original `c18` MUST remain intact and accepted under its original `g18`!
@@ -609,6 +615,23 @@ let main (_argv: string array) : int =
     $cCode1 = @"
 module G5CacheProg
 
+// @spec-test: rule.saturation.revision@0239, rule.saturation.identity@0239
+// Portable interval certificates precede the first revision-local bare proof.
+let increment (x: int) : int =
+    require (x > 0 && x < 1000)
+    ensure fun r -> r > 1
+    x + 1
+
+let twice (x: int) : int =
+    require (x > 2 && x < 1000)
+    ensure fun r -> r > 4
+    x * 2
+
+let remaining (x: int) : int =
+    require (x >= 0 && x <= 100)
+    ensure fun r -> r >= 0
+    100 - x
+
 prove (1 + 1 = 2)
 
 let safeAdd (x: int) (y: int) : int =
@@ -639,7 +662,10 @@ let main (_argv: string array) : int =
     Get-ChildItem -Path $cacheDir -Filter "*.cac" -ErrorAction SilentlyContinue | Remove-Item -Force
     $rWarm = Invoke-Clef -ArgList @("compile", $cSrc, "--check-only", "--analysis", "--timings", "--cache-dir", $cacheDir)
     $warmHits = 0
-    if ($rWarm.Output -match "hits=(\d+)\s+misses=(\d+)") { $warmHits = [int]$Matches[1] }
+    $warmMisses = -1
+    if ($rWarm.Output -match "hits=(\d+)\s+misses=(\d+)") { $warmHits = [int]$Matches[1]; $warmMisses = [int]$Matches[2] }
+    $warmOk = $rCold.Output -match 'hits=0\s+misses=7\b' -and $warmHits -eq 3 -and $warmMisses -eq 4 -and
+        $rWarm.Output -match 'contracts:\s+17/17 proved' -and $rWarm.Output -match 'obligations:\s+1/1 discharged'
 
     # Flip 1 bit in `.fnproof` on disk, delete `.cac`, re-compile -> MUST reject tampered cache (hits=0) & cleanly re-verify!
     Get-ChildItem -Path $cacheDir -Filter "*.cac" -ErrorAction SilentlyContinue | Remove-Item -Force
@@ -656,7 +682,8 @@ let main (_argv: string array) : int =
         $tamperRejOk = ($rTam.ExitCode -eq 0) -and ($rTam.Output -match "check:\s+OK") -and ($tamHits -eq 0)
     }
 
-    # Multi-dependency `warmDepFnProofCaches` (`appendMode = true`): DepA (2 fns) + DepB (2 fns) -> App MUST get 4 hits!
+    # DepA contributes two interval proofs. DepB's source sites move in the
+    # combined app, so only its two site-independent functions may hit.
     $depCacheDir = Join-Path $tmpDir "g5_dep_cache"
     $dADir = Join-Path $tmpDir "DepA"; New-Item -ItemType Directory -Path $dADir -Force | Out-Null
     $dBDir = Join-Path $tmpDir "DepB"; New-Item -ItemType Directory -Path $dBDir -Force | Out-Null
@@ -677,6 +704,10 @@ let aFn1 (x: int) : int =
     require (x >= 0 && x <= 100)
     ensure fun r -> r >= 1
     x + 1
+let aOther (x: int) : int =
+    require (x >= 0 && x <= 100)
+    ensure fun r -> r >= 0
+    100 - x
 let aFn2 (x: int) : int =
     require (x >= 1 && x <= 100)
     ensure fun r -> r >= 0
@@ -694,6 +725,8 @@ sources = ["DepB.clef"]
 "@)
     [System.IO.File]::WriteAllText((Join-Path $dBDir "DepB.clef"), @"
 module DepB
+let bLow (x: int) : int = x &&& 255
+let bHigh (x: int) : int = x ||| 255
 let bFn1 (x: int) : int =
     require (x >= 0 && x <= 100)
     ensure fun r -> r >= 2
@@ -731,9 +764,10 @@ let main (_argv: string array) : int =
     $rDepApp = Invoke-Clef -ArgList @("compile", (Join-Path $dAppDir "DepApp.fidproj"), "--check-only", "--analysis", "--timings", "--cache-dir", $depCacheDir)
     $depAppHits = 0
     if ($rDepApp.Output -match "hits=(\d+)\s+misses=(\d+)") { $depAppHits = [int]$Matches[1] }
-    $depWarmOk = ($rDepA.ExitCode -eq 0) -and ($rDepB.ExitCode -eq 0) -and ($rDepApp.ExitCode -eq 0) -and ($depAppHits -eq 4)
+    $depWarmOk = ($rDepA.ExitCode -eq 0) -and ($rDepB.ExitCode -eq 0) -and ($rDepApp.ExitCode -eq 0) -and ($depAppHits -eq 4) -and
+        $rDepApp.Output -match 'misses=4\b' -and $rDepApp.Output -match 'contracts:\s+14/14 proved' -and $rDepApp.Output -match 'obligations:\s+2/2 discharged'
 
-    if ($rCold.ExitCode -eq 0 -and $fnproofFiles.Count -ge 1 -and $rWarm.ExitCode -eq 0 -and $warmHits -ge 3 -and $tamperRejOk -and $depWarmOk) {
+    if ($rCold.ExitCode -eq 0 -and $fnproofFiles.Count -ge 1 -and $rWarm.ExitCode -eq 0 -and $warmOk -and $tamperRejOk -and $depWarmOk) {
         Pass "G5-2 .fnproof disk cache hit replayed via certVerifyBoundOne (warmHits=$warmHits, interleaved bare prove, multi-dep appendMode hits=$depAppHits/4) AND 1-bit on-disk tamper rejected fail-closed (tamHits=0, clean fallback)"
     } else {
         Fail "G5-2 .fnproof disk cache & tamper" "coldRc=$($rCold.ExitCode) fpCnt=$($fnproofFiles.Count) warmRc=$($rWarm.ExitCode) warmHits=$warmHits tamOk=$tamperRejOk depWarmOk=$depWarmOk depHits=$depAppHits"
@@ -851,7 +885,7 @@ let main (_argv: string array) : int =
     }
 
     # -----------------------------------------------------------------------
-    # G5-4: Spine 0239 `writeSaturationJson` Schema + Live `incompleteStops`
+    # G5-4: Spine 0239 `writeSaturationJson` schema and an uncommitted revision
     # -----------------------------------------------------------------------
     $rSatClean = Invoke-Clef -ArgList @("compile", $cSrc, "--check-only", "--analysis", "--no-cache", "--diag-format", "json")
     $cleanJsonOk = $false
@@ -865,7 +899,11 @@ let main (_argv: string array) : int =
         $has18Fams = ($famProps.Count -eq 18) -and ($famSum -gt 0)
         $has14Obs = (($kt.obligationsByKind.PSObject.Properties | Measure-Object).Count -eq 14) -and (($kt.pendingByKind.PSObject.Properties | Measure-Object).Count -eq 14)
         $hasForm = ($kt.form.present -eq $true) -and ($kt.form.rows -gt 0) -and ($kt.form.units -ge 1) -and ($kt.form.sha256.Length -eq 64)
-        $cleanJsonOk = ($rSatClean.ExitCode -eq 0) -and ($jc.saturation.incompleteStops.total -eq 0) -and $hasTimings -and $has18Fams -and $has14Obs -and $hasForm
+        $sat = $jc.saturation
+        $closed = $sat.stop -eq 'closure' -and $sat.remaining -eq 0 -and $sat.pendingDependencies -eq 0 -and
+            $sat.scheduled -gt 0 -and $sat.taken -eq $sat.scheduled -and $sat.analysis -eq $sat.revision -and
+            $sat.proofKernel -eq $sat.revision -and $sat.projection -eq $sat.revision
+        $cleanJsonOk = ($rSatClean.ExitCode -eq 0) -and $closed -and ($sat.incompleteStops.total -eq 0) -and $hasTimings -and $has18Fams -and $has14Obs -and $hasForm
         if (-not $cleanJsonOk) { Write-Host "  [G5-4 debug] rc=$($rSatClean.ExitCode) incTot=$($jc.saturation.incompleteStops.total) tim=$hasTimings fams=$has18Fams famSum=$famSum obs=$has14Obs form=$hasForm" }
     } catch { Write-Host "  [G5-4 debug] parseErr=$($_.Exception.Message)"; $cleanJsonOk = $false }
 
@@ -873,7 +911,7 @@ let main (_argv: string array) : int =
     [System.IO.File]::WriteAllText($f1e9Src, @"
 module G5Forall1e9
 let checkHuge () : int =
-    ensure (for i in 0 .. 1000000000 -> (i * i) % 2 = i % 2)
+    ensure (for i in 0 .. 1000000000 -> i > 0)
     0
 [<EntryPoint>]
 let main (_argv: string array) : int = checkHuge ()
@@ -885,11 +923,17 @@ let main (_argv: string array) : int = checkHuge ()
         $ji = $rSatInc.Stdout | ConvertFrom-Json
         $ist = $ji.saturation.incompleteStops
         $incDetail = "stop=$($ji.saturation.stop) total=$($ist.total) forall=$($ist.forallUnroll) reasons=$($ist.reasons -join ',')"
-        $incJsonOk = ($ist.total -ge 1) -and ($ist.forallUnroll -ge 1) -and ($ist.reasons -contains "forall_unroll_budget") -and ($ji.saturation.stop -eq "incomplete")
+        # Zero is a counterexample. Analysis must withhold commitment, with
+        # no invented budget stop or time spent unrolling a billion cases.
+        $inc = $ji.saturation
+        $incJsonOk = $rSatInc.ExitCode -eq 1 -and $ji.ok -eq $false -and $ji.summary.contracts.refuted -eq 1 -and
+            $ji.diagnostics.code -contains 'CCS8482' -and $inc.stop -eq 'incomplete' -and $inc.analysis -ne $inc.revision -and
+            $inc.proofKernel -eq $inc.revision -and $inc.projection -eq $inc.revision -and $ist.total -eq 0 -and
+            $ist.forallUnroll -eq 0 -and $ist.reasons.Count -eq 0
     } catch { $incDetail = "JSON parse error: $($_.Exception.Message)" }
 
     if ($cleanJsonOk -and $incJsonOk) {
-        Pass "G5-4 Spine 0239 writeSaturationJson schema valid (timings, 18 families, 14 ob/pending kinds, FormSoA sha256) & live incompleteStops ($incDetail vs clean total=0)"
+        Pass "G5-4 Spine 0239 writeSaturationJson schema valid (timings, 18 families, 14 ob/pending kinds, FormSoA sha256), closure and refuted quantifier ($incDetail)"
     } else {
         Fail "G5-4 Spine 0239 writeSaturationJson" "cleanOk=$cleanJsonOk incOk=$incJsonOk incDetail=[$incDetail]"
     }

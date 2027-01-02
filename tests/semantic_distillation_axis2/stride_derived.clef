@@ -1,0 +1,20 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+let inlineCase (row: int) (stride: int) : int =
+    require (0 <= row && row < 4 && 0 < stride && stride < 16)
+    let value = (row + 1) * (stride + 1)
+    prove (0 < value && value <= 64)
+    0
+
+// Extracted
+let extract (row: int) (stride: int) : int =
+    (row + 1) * (stride + 1)
+
+let helperCase (row: int) (stride: int) : int =
+    require (0 <= row && row < 4 && 0 < stride && stride < 16)
+    let value = extract row stride
+    prove (0 < value && value <= 64)
+    0
+
+let main () : int = 0

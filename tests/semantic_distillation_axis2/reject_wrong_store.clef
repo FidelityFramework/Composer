@@ -1,0 +1,13 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+let inlineCase (a: int array) (b: int array) (i: int) : int =
+    if 0 <= i && i < a.Length then b.[i] else 0
+
+// Extracted
+let inside (a: int array) (i: int) : bool = 0 <= i && i < a.Length
+
+let helperCase (a: int array) (b: int array) (i: int) : int =
+    if inside a i then b.[i] else 0
+
+let main () : int = 0

@@ -1,0 +1,30 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.saturation.unbounded@0239, rule.index.required@0062
+module Fixture
+
+type Block = { Items: int array }
+type Page = { Block: Block }
+type Book = { Page: Page }
+type Shelf = { Book: Book }
+
+let inlineCase (s: Shelf) (i: int) : int =
+    if 0 <= i && i < s.Book.Page.Block.Items.Length then
+        s.Book.Page.Block.Items.[i]
+    else 0
+
+// Extracted
+let extent (s: Shelf) : int = s.Book.Page.Block.Items.Length
+
+let helperCase (s: Shelf) (i: int) : int =
+    let a1 = s.Book.Page.Block.Items
+    let a2 = a1
+    let a3 = a2
+    let a4 = a3
+    let a5 = a4
+    let a6 = a5
+    let a7 = a6
+    let a8 = a7
+    let a9 = a8
+    let a10 = a9
+    if 0 <= i && i < extent s then a10.[i] else 0
+
+let main () : int = 0

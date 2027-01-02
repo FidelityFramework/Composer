@@ -1,0 +1,10 @@
+/// @spec-test: rule.prove.obligation@0039, rule.shift.left-value@0050, rule.width-inference.no-silent-overflow@0234
+module Fixture
+
+let test () : int =
+    prove ((-1 <<< 1) = -2)
+    prove ((-1 <<< 63) = -9223372036854775808)
+    prove ((1 <<< 10) = 1024)
+    0
+
+let main () : int = 0

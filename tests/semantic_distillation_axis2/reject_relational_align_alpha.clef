@@ -1,0 +1,17 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039
+module Fixture
+
+let inlineCase (left: int) (right: int) : int =
+    require (left = right)
+    prove (right = left + 1)
+    0
+
+// Extracted
+let aligned (publicValue: int) (peer: int) : bool = peer = publicValue
+
+let helperCase (left: int) (right: int) : int =
+    require (aligned left right)
+    prove (right = left + 1)
+    0
+
+let main () : int = 0

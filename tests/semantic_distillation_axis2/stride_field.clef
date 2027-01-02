@@ -1,0 +1,22 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+type Table = { Stride: int }
+
+let inlineCase (row: int) (col: int) (t: Table) : int =
+    require (0 <= row && row < 3 && 0 <= col && col < 16 && t.Stride = 16)
+    let value = row * t.Stride + col
+    prove (0 <= value && value < 64)
+    0
+
+// Extracted
+let extract (row: int) (col: int) (t: Table) : int =
+    row * t.Stride + col
+
+let helperCase (row: int) (col: int) (t: Table) : int =
+    require (0 <= row && row < 3 && 0 <= col && col < 16 && t.Stride = 16)
+    let value = extract row col t
+    prove (0 <= value && value < 64)
+    0
+
+let main () : int = 0

@@ -1,0 +1,13 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Store = { Items: int array; Used: int }
+
+let reserve (t: Store) : int =
+    if 0 <= t.Used && t.Used < t.Items.Length then t.Used else -1
+
+let read (t: Store) : int =
+    let k = reserve t
+    if k >= 0 then t.Items.[k] else 0
+
+let main () : int = 0

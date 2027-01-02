@@ -1,0 +1,24 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+let inlineCase (x: int) : int =
+    require (0 <= x && x < 100)
+    let value =
+        let a = Array.create x 9
+        a.Length
+    prove (value = x)
+    0
+
+// Extracted
+let extract (x: int) : int =
+    require (0 <= x && x < 100)
+    let a = Array.create x 9
+    a.Length
+
+let helperCase (x: int) : int =
+    require (0 <= x && x < 100)
+    let value = extract x
+    prove (value = x)
+    0
+
+let main () : int = 0

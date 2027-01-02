@@ -1,0 +1,17 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039
+module Fixture
+
+let inlineCase (a: float) (b: float) (c: float) : int =
+    require (a = 9007199254740992.0 && b = -9007199254740992.0 && c = 0.5)
+    prove ((a + b) + c = a + (b + c))
+    0
+
+// Extracted
+let ordered (a: float) (b: float) (c: float) : float = (a + b) + c
+
+let helperCase (a: float) (b: float) (c: float) : int =
+    require (a = 9007199254740992.0 && b = -9007199254740992.0 && c = 0.5)
+    prove (ordered a b c = a + (b + c))
+    0
+
+let main () : int = 0

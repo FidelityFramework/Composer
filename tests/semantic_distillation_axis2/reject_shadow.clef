@@ -1,0 +1,17 @@
+/// @spec-test: rule.ensure.obligation@0038, rule.scope.name-used-in-scope@0046
+module Fixture
+
+let literal limit = 7
+
+let inlineCase (x: int) : int =
+    ensure fun r -> r = 7
+    x
+
+// Extracted
+let echo (limit: int) : int = limit
+
+let helperCase (x: int) : int =
+    ensure fun r -> r = 7
+    echo x
+
+let main () : int = 0

@@ -1,0 +1,24 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Buffer = { Start: int array; Source: int array }
+
+let tokStart (t: Buffer) (k: int) : int =
+    require (0 <= k && k < t.Start.Length)
+    t.Start.[k]
+
+let offset (t: Buffer) (k: int) : int =
+    require (0 <= k && k < t.Start.Length)
+    tokStart t k
+
+let nested (t: Buffer) (k: int) : int =
+    require (0 <= k && k < t.Start.Length)
+    offset t k
+
+let bad (t: Buffer) (u: Buffer) (k: int) : int =
+    require (0 <= k && k < t.Start.Length)
+    if 0 <= tokStart t k && offset t k < t.Source.Length then
+        u.Source.[nested t k]
+    else 0
+
+let main () : int = 0

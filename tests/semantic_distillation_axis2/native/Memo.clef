@@ -1,0 +1,122 @@
+/// @spec-test: rule.saturation.identity@0239, rule.saturation.revision@0239, rule.mutable-storage.reads-same-value@0040
+module Memo
+
+open Clef.Arena.SyntaxKinds
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+
+// Deliberately reuse the very same nodes, including a shared interior addition.
+let sameNode () : int =
+    let ast = astSoaCreate 16
+    let tok = tokenSoaCreate 4
+    let sym = symStoreCreate 0
+    let empty : int array = Array.zeroCreate 0
+    let env = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
+    let rel = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    let pool = ccPoolStoreCreate ()
+    let meta : int array = Array.zeroCreate FMETA_LEN
+    let st : int array = Array.zeroCreate (1 + stSlotIdx StateSlot.WordSize)
+    ccBindProofRevision env rel st
+    let t = rel.Summaries
+    let memo = t.Memo
+    let mutable i = 1
+    while i <= 2 do
+        decreases (3 - i)
+        tok.Binder.[i] <- 10 + i
+        ast.Kind.[i] <- NodeKind.Var
+        ast.F1.[i] <- nodeIndex i
+        ast.F4.[i] <- nodeIndex (int VarKind.Local)
+        ast.Ty.[i] <- nodeIndex (int PrimType.Int)
+        i <- i + 1
+    i <- 3
+    while i <= 5 do
+        decreases (6 - i)
+        ast.Kind.[i] <- NodeKind.Binop
+        ast.F1.[i] <- nodeIndex (if i = 5 then int TokenKind.Minus else int TokenKind.Plus)
+        ast.F2.[i] <- nodeIndex (if i = 4 then 3 else 1)
+        ast.F3.[i] <- nodeIndex 2
+        ast.Ty.[i] <- nodeIndex (int PrimType.Int)
+        i <- i + 1
+    i <- 6
+    while i <= 7 do
+        decreases (8 - i)
+        ast.Kind.[i] <- NodeKind.Var
+        ast.F4.[i] <- nodeIndex (int VarKind.ConstLit)
+        ast.Ty.[i] <- nodeIndex (int PrimType.Int)
+        ast.Aux.[i] <- i
+        i <- i + 1
+    ast.Kind.[8] <- NodeKind.Binop
+    ast.F1.[8] <- nodeIndex (int TokenKind.Plus)
+    ast.F2.[8] <- nodeIndex 6
+    ast.F3.[8] <- nodeIndex 7
+    ast.Ty.[8] <- nodeIndex (int PrimType.Int)
+    let closed = sdEvaluate 8 empty tok ast empty sym env rel meta true
+    let exact = sdEvaluate 3 empty tok ast empty sym env rel meta true
+    let unchecked = sdEvaluate 3 empty tok ast empty sym env rel meta false
+    let modes = exact <> 0 && unchecked = 0 && t.Safety = SdSafety.Unsafe
+    let full = memo.Hits
+    let again = sdEvaluate 3 empty tok ast empty sym env rel meta false
+    let unsafeHit = again = 0 && t.Safety = SdSafety.Unsafe && memo.Hits = full + 1
+    let probes = memo.Queries
+    let params = Array.create 1 11
+    let actuals = Array.create 1 6
+    let a = sdEvaluateSub params actuals 1 (-1) 0 false 3 empty tok ast empty sym env rel meta true
+    actuals.[0] <- 7
+    let b = sdEvaluateSub params actuals 1 (-1) 0 false 3 empty tok ast empty sym env rel meta true
+    let substitutions = a <> 0 && b <> 0 && a <> b && probes = memo.Queries
+    let distinct = memo.Index.Count
+    let current = sdEvaluateFrames false 0 0 true empty empty 0 (-1) 0 false 3 empty tok ast empty sym env rel meta true
+    let indexed = sdEvaluateFrames true 0 0 false empty empty 0 (-1) 0 false 3 empty tok ast empty sym env rel meta true
+    let modeKeys = current = exact && indexed = exact && memo.Index.Count = distinct + 6
+    let diff = sdEvaluate 5 empty tok ast empty sym env rel meta true
+    let mark = ccPoolPush pool env rel meta
+    feAddLo env meta 11 1
+    feAddHi env meta 11 1
+    feAddLo env meta 12 1
+    feAddHi env meta 12 1
+    feAddEq env meta 11 12 0
+    let pure = memo.PureHits
+    let constant = sdEvaluate 8 empty tok ast empty sym env rel meta true
+    let closedHit = closed = sdConstant ast 13 && constant = closed && memo.PureHits = pure + 1
+    let folded = sdEvaluate 5 empty tok ast empty sym env rel meta true
+    let parent = sdEvaluate 4 empty tok ast empty sym env rel meta false
+    let before = memo.Hits
+    let child = sdEvaluate 3 empty tok ast empty sym env rel meta false
+    let interior = parent <> 0 && child = exact && memo.Hits = before + 1 &&
+                   t.Args.Length >= 3 && t.Args.[1] = 2 && t.Args.[2] = 2
+    let first = memo.Clock.EnvEpoch
+    ccPoolRestore pool mark env rel meta
+    let restored = sdEvaluate 3 empty tok ast empty sym env rel meta false
+    let sibling = restored = 0 && t.Safety = SdSafety.Unsafe && memo.Clock.EnvEpoch > first
+    feAddLo env meta 11 3
+    feAddHi env meta 11 3
+    feAddLo env meta 12 4
+    feAddHi env meta 12 4
+    let changed = sdEvaluate 3 empty tok ast empty sym env rel meta false
+    let interval = changed = exact && t.Args.Length >= 3 && t.Args.[1] = 7 && t.Args.[2] = 7
+    ccPoolPop pool mark env rel meta
+    let outer = sdEvaluate 5 empty tok ast empty sym env rel meta true
+    let unbounded = sdEvaluate 3 empty tok ast empty sym env rel meta false
+    let rollback = diff <> 0 && folded = sdConstant ast 0 && diff <> folded && outer = diff && unbounded = 0
+    sdResetMemo memo
+    ccPoolStoreRelease pool
+    relEnvStoreRelease rel
+    fEnvStoreRelease env
+    if not modes then 1
+    elif mark < 0 || not interior then 2
+    elif not sibling then 3
+    elif not interval then 4
+    elif not rollback then 5
+    elif memo.Index.Count <> 0 then 6
+    elif not unsafeHit then 7
+    elif not substitutions then 8
+    elif not modeKeys then 9
+    elif not closedHit then 10
+    else 0

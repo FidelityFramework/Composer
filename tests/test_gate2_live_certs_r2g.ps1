@@ -121,6 +121,8 @@ open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 /// (a) Honest diffing: a legacy Static/Proved obligation with NO valid bound cert in LiveCertLedger
 /// MUST cause pkShadowVerifyProject to fail with diffs > 0!
 let testHonestDiffOnUnbackedProved () : bool =
+    let ast = astSoaCreate 16
+    let ex : int array = Array.zeroCreate 0
     let phgHdr : int array = Array.zeroCreate 32
     phgHdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 16
     let phgObs = phgObsSoaCreate 8
@@ -132,14 +134,14 @@ let testHonestDiffOnUnbackedProved () : bool =
     let obIdx = phgAddObligation phgHdr phgObs 2 (int ObligationKind.DivNonZero) (int ObligationStatus.Static) 5 5 0
     phgRecountObligations phgHdr phgObs
     let stats : int array = Array.zeroCreate 16
-    let okSh = pkShadowVerifyProject phgHdr phgObs phgCts form false ledger stats
+    let okSh = pkShadowVerifyProject ast ex phgHdr phgObs phgCts form false ledger stats
     // Also verify independent goalHash recomputation: binding a valid cert for DivNonZero onto an ArrBounds obligation MUST fail closed!
     let pOutM : int array = Array.zeroCreate 3
     let wrongKindGoalH = certComputeGoalHash CGOAL_OBLIGATION obIdx 2 (int ObligationKind.ArrBounds) 0
     let cWrong = pkEmitBoundFarkasGap ledger obIdx 2 0 CGOAL_OBLIGATION wrongKindGoalH 0 0 1 pOutM
     if cWrong >= 0 then liveCertRecordObs ledger obIdx cWrong pOutM.[0] wrongKindGoalH pOutM.[1] pOutM.[2]
     let statsM : int array = Array.zeroCreate 16
-    let okShMismatch = pkShadowVerifyProject phgHdr phgObs phgCts form false ledger statsM
+    let okShMismatch = pkShadowVerifyProject ast ex phgHdr phgObs phgCts form false ledger statsM
     obIdx >= 0 && not okSh && stats.[4] > 0 && cWrong >= 0 && not okShMismatch && statsM.[4] > 0 && statsM.[11] > 0
 
 /// (b) CutSat > 128 rows (140 rows!) with huge overflow coefficients (> CERT_SAFE_FAC) in irrelevant non-core rows
@@ -172,7 +174,7 @@ let testCutSatGt64ProofDag () : bool =
     let ledger = liveCertLedgerCreate 8 8
     ledger.Enabled.[0] <- 1
     let premOut : int array = Array.zeroCreate 4
-    let cIdx = pkBridgeCutSatDagToBoundCert ledger 7 42 0 CGOAL_CONTRACT 99991 cs premOut
+    let cIdx = pkBridgeCutSatDagToBoundCert (pkAuditScratchCreate ()) ledger 7 42 0 CGOAL_CONTRACT 99991 cs premOut
     let okVerify =
         solved = 1 && cIdx >= 0 &&
         certVerifyBoundOne ledger.Buf ledger.Buf.Scratch cIdx 7 42 premOut.[0] 99991 ledger.SitePremPool premOut.[1] premOut.[2] = CERT_VERDICT_ACCEPTED

@@ -1,0 +1,17 @@
+/// @spec-test: rule.arithmetic.integer-exact@0044, rule.ensure.obligation@0038
+module Fixture
+
+let negate (i: int) : int = -i
+let bump (i: int) : int = i + 1
+
+let invert (i: int) : int =
+    require (i >= -100 && i <= 100)
+    ensure fun r -> r = 0 - i
+    negate i
+
+let classify (i: int) : int =
+    require (i >= -100 && i <= 100)
+    ensure fun r -> r <= -2
+    if bump i < 0 then i else -2
+
+let main () : int = 0

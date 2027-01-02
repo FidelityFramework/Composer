@@ -1,0 +1,15 @@
+/// @spec-test: rule.saturation.identity@0239, rule.index.required@0062
+module Fixture
+
+let inlineCase (x: int) : int =
+    let a : int array = Array.zeroCreate (if x < 0 then 8 elif x = 0 then 4 else 6)
+    a.[3]
+
+// Extracted
+let capacity (x: int) : int = if x < 0 then 8 elif x = 0 then 4 else 6
+
+let helperCase (x: int) : int =
+    let a : int array = Array.zeroCreate (capacity x)
+    a.[3]
+
+let main () : int = 0

@@ -1,0 +1,24 @@
+/// @spec-test: rule.require.premise@0038, rule.ensure.obligation@0038
+module Fixture
+
+type Color = | Red = 0 | Blue = 1
+
+let inlineCase (c: Color) : bool =
+    require (c = Color.Red)
+    ensure fun r -> r
+    match c with
+    | Color.Red -> true
+    | _ -> false
+
+// Extracted
+let extract (c: Color) : bool =
+    match c with
+    | Color.Red -> true
+    | _ -> false
+
+let helperCase (c: Color) : bool =
+    require (c = Color.Red)
+    ensure fun r -> r
+    extract c
+
+let main () : int = 0

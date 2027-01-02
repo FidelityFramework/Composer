@@ -1,0 +1,11 @@
+/// @spec-test: rule.contract.pure@0031
+module Fixture
+
+let writes (a: int array) : bool =
+    a.[0] <- 7
+    true
+let bad (a: int array) : int =
+    require (writes a)
+    0
+
+let main () : int = 0

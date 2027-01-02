@@ -1,0 +1,34 @@
+/// @spec-test: rule.index.required@0062, rule.slice.required@0067, rule.ensure.obligation@0038
+module Helpers
+
+type Columns = { Items: int array; Used: int }
+
+let inBounds (i: int) (n: int) : bool =
+    ensure fun r -> r = (0 <= i && i < n)
+    i >= 0 && n > i
+
+let cmpLe (x: int) (y: int) : bool = not (x > y)
+
+let sliceFits (off: int) (count: int) (n: int) : bool =
+    off >= 0 && count >= 0 && off <= n && count <= n - off
+
+let flatIdx (row: int) (col: int) : int = row * 4 + col
+
+let items (x: Columns) : int array = x.Items
+let capacity (x: Columns) : int = (items x).Length
+
+let read (x: Columns) (i: int) : int =
+    if inBounds i (capacity x) then x.Items.[i] else 0
+
+let flat (a: int array) (r: int) (c: int) : int =
+    require (a.Length >= 16 && 0 <= r && r < 4 && 0 <= c && c < 4)
+    a.[flatIdx r c]
+
+let sliceAt (a: int array) (off: int) (count: int) : int =
+    require (off >= 0 && off <= 8 && count > 0 && count <= 8 && a.Length >= 0)
+    if sliceFits off count a.Length then a.[off..off + count - 1].Length else 0
+
+let compareAt (a: int array) (i: int) : int =
+    if cmpLe 0 i && i < a.Length then a.[i] else 0
+
+let main () : int = 0

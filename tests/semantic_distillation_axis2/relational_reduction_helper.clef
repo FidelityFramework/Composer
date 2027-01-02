@@ -1,0 +1,19 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039
+module Fixture
+
+let inlineCase (x: int) (y: int) (z: int) : int =
+    require (0 <= x && x <= 10 && 0 <= y && y <= 10 && 0 <= z && z <= 10)
+    let acc = (x + y) + z
+    prove (acc = z + y + x)
+    acc
+
+// Extracted
+let add (acc: int) (item: int) : int = item + acc
+
+let helperCase (x: int) (y: int) (z: int) : int =
+    require (0 <= x && x <= 10 && 0 <= y && y <= 10 && 0 <= z && z <= 10)
+    let acc = add (add x y) z
+    prove (acc = z + y + x)
+    acc
+
+let main () : int = 0

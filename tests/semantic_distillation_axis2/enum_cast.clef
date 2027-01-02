@@ -1,0 +1,23 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+type Color = | Red = 0 | Blue = 1
+
+let inlineCase (x: int) : int =
+    require (x = 1)
+    let value = enum<Color>(x)
+    prove (value = Color.Blue)
+    0
+
+// Extracted
+let extract (x: int) : Color =
+    require (x = 1)
+    enum<Color>(x)
+
+let helperCase (x: int) : int =
+    require (x = 1)
+    let value = extract x
+    prove (value = Color.Blue)
+    0
+
+let main () : int = 0

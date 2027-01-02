@@ -1,0 +1,15 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039, rule.require.premise@0038, rule.ensure.obligation@0038
+module Fixture
+
+let inlineCase (n: int) (d: int) : int =
+    require (d <> 0 && n / d > 0)
+    0
+
+// Extracted
+let nonzero (x: int) : bool = x <> 0
+
+let helperCase (n: int) (d: int) : int =
+    require (nonzero d && n / d > 0)
+    0
+
+let main () : int = 0

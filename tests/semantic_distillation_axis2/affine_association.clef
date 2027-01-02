@@ -1,0 +1,15 @@
+/// @spec-test: rule.saturation.identity@0239, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let inlineCase (a: int array) (i: int) (k: int) (j: int) : int =
+    require (0 <= i && i < 10 && 0 <= k && k < 10 && 0 <= j && j < 10)
+    if (i + k) + j < a.Length then a.[i + (j + k)] else 0
+
+// Extracted
+let position (i: int) (k: int) : int = k + i
+
+let helperCase (a: int array) (i: int) (k: int) (j: int) : int =
+    require (0 <= i && i < 10 && 0 <= k && k < 10 && 0 <= j && j < 10)
+    if i + (j + k) < a.Length then a.[position i k + j] else 0
+
+let main () : int = 0

@@ -1,0 +1,30 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038, rule.ensure.obligation@0038, rule.index.required@0062, rule.invariant.while.obligation-step@0041, rule.decreases.loop.smaller@0041, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+let inlineCase (a: int array) (i: int) : int =
+    require (0 <= i && i < a.Length)
+    require (for x in a -> x >= 0)
+    prove (a.[i] >= 0)
+    0
+
+// Extracted
+let myForall (pred: int -> bool) (a: int array) : bool =
+    ensure (fun r -> r = (for x in a -> pred x))
+    let n = a.Length
+    let mutable ok = true
+    let mutable i = 0
+    while i < n && ok do
+        invariant (0 <= i && i <= n && (ok = (for k in 0 .. i - 1 -> pred a.[k])))
+        decreases (n - i)
+        let cur = i
+        if not (pred a.[cur]) then ok <- false
+        i <- cur + 1
+    ok
+
+let helperCase (a: int array) (i: int) : int =
+    require (0 <= i && i < a.Length)
+    require (myForall (fun x -> x >= 0) a)
+    prove (a.[i] >= 0)
+    0
+
+let main () : int = 0

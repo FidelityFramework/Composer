@@ -1,0 +1,19 @@
+/// @spec-test: rule.require.obligation@0038, rule.ensure.premise@0038
+module Fixture
+
+let capacity (cur: int) (need: int) : int =
+    require (need >= 1)
+    ensure fun r -> r >= need && r >= 1
+    let c = if cur < 16 then 16 else cur
+    let dbl = if c <= 2305843009213693951 then c * 2 else need
+    if dbl >= need then dbl else need
+
+let consume (n: int) : int =
+    require (n >= 2)
+    n
+
+let bad (data: int array) (need: int) : int =
+    require (need >= 1)
+    consume (capacity data.Length need)
+
+let main () : int = 0

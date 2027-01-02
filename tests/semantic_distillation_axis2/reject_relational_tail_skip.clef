@@ -1,0 +1,51 @@
+/// @spec-test: rule.saturation.dependencies@0239, rule.lemma.at-module-level@0039, rule.contracts.erased-clauses-proof-only@0038
+module Fixture
+
+let reference (n: int) : int =
+    let mutable i = 0
+    let mutable count = 0
+    while i < n do
+        count <- count + 2
+        i <- i + 1
+    count
+
+let inlineCase (n: int) : int =
+    let mutable i = 0
+    let mutable count = 0
+    while i < n do
+        count <- count + 2
+        i <- i + 1
+    while i < 1025 do
+        count <- count + 2
+        i <- i + 1
+    count
+
+prove alignedInline (n: int) =
+    require (0 <= n && n <= 1024)
+    let _ =
+        (Trace.of (inlineCase n), Trace.of (reference n))
+        |> Trace.alignLoops (1, 1) (fun a b -> a = b)
+    ()
+
+// Extracted
+let before (i: int) (n: int) : bool = i < n
+
+let helperCase (n: int) : int =
+    let mutable i = 0
+    let mutable count = 0
+    while i < n do
+        count <- count + 2
+        i <- i + 1
+    while before i 1025 do
+        count <- count + 2
+        i <- i + 1
+    count
+
+prove alignedHelper (n: int) =
+    require (0 <= n && n <= 1024)
+    let _ =
+        (Trace.of (helperCase n), Trace.of (reference n))
+        |> Trace.alignLoops (1, 1) (fun a b -> a = b)
+    ()
+
+let main () : int = 0

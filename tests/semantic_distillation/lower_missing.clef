@@ -1,0 +1,9 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+let before (i: int) (n: int) : bool = i < n
+
+let bad (a: int array) (i: int) : int =
+    if before i a.Length then a.[i] else 0
+
+let main () : int = 0

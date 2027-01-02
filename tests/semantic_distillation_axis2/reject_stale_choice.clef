@@ -1,0 +1,21 @@
+/// @spec-test: rule.prove.obligation@0039, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+let inlineCase (x: int) : int =
+    let mutable n = x
+    let y = if n = 0 then 0 else 1
+    n <- 0
+    prove (n <> 0 || y = 0)
+    0
+
+// Extracted
+let choose (n: int) : int = if n = 0 then 0 else 1
+
+let helperCase (x: int) : int =
+    let mutable n = x
+    let y = choose n
+    n <- 0
+    prove (n <> 0 || y = 0)
+    0
+
+let main () : int = 0

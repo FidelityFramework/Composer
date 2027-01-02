@@ -1,0 +1,14 @@
+/// @spec-test: rule.recursive.decreases-in-contract@0037, rule.ensure.obligation@0038
+module Fixture
+
+let rec countDown (n: int) : int =
+    require (n >= 0)
+    decreases n
+    ensure fun r -> r = 0
+    if n = 0 then 0 else countDown (n - 1)
+
+let read (a: int array) (n: int) : int =
+    require (n >= 0 && a.Length > 0)
+    a.[countDown n]
+
+let main () : int = 0

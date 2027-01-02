@@ -1,0 +1,10 @@
+/// @spec-test: rule.arithmetic.integer-exact@0044, rule.ensure.obligation@0038
+module Fixture
+
+let negate (i: int) : int = -i
+
+let bad (i: int) : int =
+    ensure fun r -> r = 0 - i
+    negate i
+
+let main () : int = 0

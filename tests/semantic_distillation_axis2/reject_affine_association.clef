@@ -1,0 +1,19 @@
+/// @spec-test: rule.saturation.identity@0239, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let inlineCase (i: int) (k: int) (j: int) : int =
+    require (i = 9223372036854775807 && k = 1 && j = -1)
+    let partial = i + k
+    prove (partial > 0)
+    partial + j
+
+// Extracted
+let position (i: int) (k: int) : int = k + i
+
+let helperCase (i: int) (k: int) (j: int) : int =
+    require (i = 9223372036854775807 && k = 1 && j = -1)
+    let partial = position i k
+    prove (partial > 0)
+    partial + j
+
+let main () : int = 0

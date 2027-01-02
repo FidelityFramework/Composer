@@ -1,0 +1,15 @@
+/// @spec-test: rule.saturation.identity@0239, rule.slice.required@0067
+module Fixture
+
+let inlineCase (a: int array) (i: int) (k: int) : int =
+    require (0 <= i && i < 4 && k = 4 && a.Length >= 16)
+    a.[i * k..(1 + i) * k - 1].Length
+
+// Extracted
+let finish (i: int) (k: int) : int = k * (i + 1) - 1
+
+let helperCase (a: int array) (i: int) (k: int) : int =
+    require (0 <= i && i < 4 && k = 4 && a.Length >= 16)
+    a.[k * i..finish i k].Length
+
+let main () : int = 0

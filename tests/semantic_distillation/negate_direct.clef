@@ -1,0 +1,8 @@
+/// @spec-test: rule.index.required@0062, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let read (a: int array) (i: int) : int =
+    require (a.Length >= 10 && -9 <= i && i <= 0)
+    a.[-i]
+
+let main () : int = 0

@@ -104,7 +104,11 @@ let writeSaturationJson
         bufEmitInt buf pos journal.State.[3]
         bufEmitStr buf pos "\",\"projection\":\""
         bufEmitInt buf pos rev
-        bufEmitStr buf pos "\",\"limits\":{},\"stop\":\""
+        bufEmitStr buf pos "\",\"limits\":{"
+        if journal.State.[PHG_FORALL_UNROLL_LIMIT] > 0 then
+            bufEmitStr buf pos "\"forallUnroll\":"
+            bufEmitInt buf pos journal.State.[PHG_FORALL_UNROLL_LIMIT]
+        bufEmitStr buf pos "},\"stop\":\""
         bufEmitStr buf pos (if complete then "closure" elif exhausted then "exhaustion" else "incomplete")
         bufEmitStr buf pos "\","
         writeFrontierJson buf pos journal.State.[4] journal.State.[6]
@@ -712,6 +716,257 @@ let dumpRpcWait (src: int array) (tok: TokenSoA) (sym: SymStore) (filePaths: str
         bufEmitStr buf pos " more call(s) not listed"
         emit ()
 
+/// Phase A classifier (`--dump-pending-arrbounds`): emits structured deterministic root-cause summary
+/// of every pending `ArrBounds` obligation (buckets, top 30 files, top 40 `(file, fn)` hotspots).
+let dumpPendingArrBounds
+    (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
+    (phgHdr: int array) (phgObs: PhgObsSoA) (ccPool: CcPoolStore)
+    (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) : unit =
+    require (phgHdr.Length >= 32 && ccPool.Raw.Length >= CC_POOL_LEN)
+    let obTotRaw = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+    let obLim0 = if obTotRaw < 0 then 0 elif obTotRaw <= phgObs.Status.Length then obTotRaw else phgObs.Status.Length
+    let obLim = if obLim0 <= phgObs.Site.Length && obLim0 <= phgObs.Kind.Length then obLim0 else 0
+    let fnCntRaw = st.[stSlotIdx StateSlot.FnCnt]
+    let fnCnt = if fnCntRaw <= 0 then 0 elif fnCntRaw <= sym.Core.Fn.DeclNode.Length then fnCntRaw else sym.Core.Fn.DeclNode.Length
+    let effFileCnt = if fileCnt > 0 then fileCnt else 1
+    let fileCounts : int array = Array.zeroCreate effFileCnt
+    let fnCounts : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
+    let fnFileIdx : int array = Array.create (if fnCnt > 0 then fnCnt else 1) (-1)
+    let fnHasReq : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
+    let mutable fScan = 0
+    while fScan < fnCnt do
+        invariant (0 <= fScan && fScan <= fnCnt)
+        decreases (fnCnt - fScan)
+        let dn = sym.Core.Fn.DeclNode.[fScan]
+        if dn >= 0 && dn < ast.Kind.Length then
+            let bN = ast.F5.[dn]
+            if bN >= 0 && bN < ast.Kind.Length then
+                let bk = int ast.Kind.[bN]
+                if bk = int NodeKind.Require then
+                    fnHasReq.[fScan] <- 1
+                elif bk = int NodeKind.Block then
+                    let bs = ast.F1.[bN].Idx
+                    let bc = ast.F2.[bN].Idx
+                    let mutable bi = 0
+                    while bi < bc && fnHasReq.[fScan] = 0 && bs >= 0 && bs + bi < ex.Length do
+                        let sn = ex.[bs + bi]
+                        if sn >= 0 && sn < ast.Kind.Length && int ast.Kind.[sn] = int NodeKind.Require then
+                            fnHasReq.[fScan] <- 1
+                        bi <- bi + 1
+        fScan <- fScan + 1
+    let mutable totArr = 0
+    let mutable dischArr = 0
+    let mutable pendArr = 0
+    let mutable ge0Known = 0
+    let mutable ge0Missing = 0
+    let mutable inLoop = 0
+    let mutable nonLoop = 0
+    let mutable rcvBareParam = 0
+    let mutable rcvImmRecFld = 0
+    let mutable rcvMutRecFld = 0
+    let mutable rcvLocalLet = 0
+    let mutable rcvFixedSlot = 0
+    let mutable rcvOther = 0
+    let mutable openWorldCnt = 0
+    let mutable internalFnCnt = 0
+    let mutable fnHasReqCnt = 0
+    let mutable fnNoReqCnt = 0
+    let mutable afterWriteCnt = 0
+    let mutable beforeWriteCnt = 0
+    let cMeta = ccPool.Conditions.[0].Meta
+    let mutable oi = 0
+    while oi < obLim do
+        invariant (0 <= oi && oi <= obLim)
+        decreases (obLim - oi)
+        if phgObs.Kind.[oi] = ObligationKind.ArrBounds then
+            totArr <- totArr + 1
+            let stOb = phgObs.Status.[oi]
+            if stOb = ObligationStatus.Static || stOb = ObligationStatus.Solver then
+                dischArr <- dischArr + 1
+            elif stOb = ObligationStatus.Pending then
+                pendArr <- pendArr + 1
+                let site = phgObs.Site.[oi].Idx - 1
+                let validSite = site >= 0 && site < ast.Kind.Length
+                let ownFi = if validSite && site < ast.Owner.Length then ast.Owner.[site] else -1
+                // 1. Ge0Known vs Ge0Missing
+                let idxN = if validSite && (ast.Kind.[site] = NodeKind.Index || ast.Kind.[site] = NodeKind.AssignIdx) then ast.F2.[site].Idx else -1
+                let isNonNegIntLit =
+                    idxN >= 0 && idxN < ast.Kind.Length && ast.Kind.[idxN] = NodeKind.Int &&
+                    ast.F1.[idxN].Idx >= 0 && parseIntVal src tok ast.F1.[idxN].Idx >= 0
+                if (oi < phgObs.IndexSign.Length && phgObs.IndexSign.[oi] = 1) || isNonNegIntLit then
+                    ge0Known <- ge0Known + 1
+                else
+                    ge0Missing <- ge0Missing + 1
+                // 2. InLoop vs NonLoop & 6. AfterWriteOrCall vs BeforeWrite
+                let mutable foundLoop = false
+                let mutable foundPriorWrite = false
+                if validSite && ast.Control.Length >= ast.Kind.Length then
+                    let mutable cur = site
+                    let mutable steps = 0
+                    while cur >= 0 && cur < ast.Kind.Length && steps < 256 do
+                        invariant (0 <= steps && steps <= 256)
+                        decreases (256 - steps)
+                        let par = ast.Control.[cur]
+                        if par >= 0 && par < ast.Kind.Length then
+                            let pk = ast.Kind.[par]
+                            if pk = NodeKind.While || pk = NodeKind.For then
+                                foundLoop <- true
+                            elif pk = NodeKind.Block && not foundPriorWrite then
+                                let bs = ast.F1.[par].Idx
+                                let bc = ast.F2.[par].Idx
+                                let mutable bi = 0
+                                let mutable hitCur = false
+                                while bi < bc && not hitCur && not foundPriorWrite && bs >= 0 && bs + bi < ex.Length do
+                                    let sn = ex.[bs + bi]
+                                    if sn = cur then hitCur <- true
+                                    elif sn >= 0 && sn < ast.Kind.Length && (phgMayWrite ast sn || (sn < ast.StorageEffects.Length && (ast.StorageEffects.[sn] >>> STORAGE_WRITE_SHIFT) <> 0)) then
+                                        foundPriorWrite <- true
+                                    bi <- bi + 1
+                        cur <- if par >= 0 && par < ast.Kind.Length && par <> cur then par else -1
+                        steps <- steps + 1
+                if foundLoop then inLoop <- inLoop + 1 else nonLoop <- nonLoop + 1
+                if foundPriorWrite then afterWriteCnt <- afterWriteCnt + 1 else beforeWriteCnt <- beforeWriteCnt + 1
+                // 3. Receiver shape
+                let isFixedSlotIdx =
+                    if idxN < 0 || idxN >= ast.Kind.Length then false
+                    else
+                        let ik = ast.Kind.[idxN]
+                        if ik = NodeKind.Int then true
+                        elif ik = NodeKind.Var && ast.F4.[idxN].Idx = int VarKind.ConstLit then true
+                        elif ik = NodeKind.Call && ast.F3.[idxN].Idx <= 1 then
+                            let ac = ast.F3.[idxN].Idx
+                            if ac = 0 then true
+                            else
+                                let a0s = ast.F2.[idxN].Idx
+                                let a0 = if a0s >= 0 && a0s < ex.Length then ex.[a0s] else -1
+                                a0 >= 0 && a0 < ast.Kind.Length &&
+                                (ast.Kind.[a0] = NodeKind.Int ||
+                                 (ast.Kind.[a0] = NodeKind.Field && ast.F4.[a0].Idx = int FieldKind.EnumMember) ||
+                                 (ast.Kind.[a0] = NodeKind.Var && ast.F4.[a0].Idx = int VarKind.ConstLit))
+                        else false
+                if isFixedSlotIdx then
+                    rcvFixedSlot <- rcvFixedSlot + 1
+                elif validSite && (ast.Kind.[site] = NodeKind.Index || ast.Kind.[site] = NodeKind.AssignIdx) then
+                    let arrN = ast.F1.[site].Idx
+                    if arrN >= 0 && arrN < ast.Kind.Length then
+                        let ak = ast.Kind.[arrN]
+                        if ak = NodeKind.Field && ast.F4.[arrN].Idx = int FieldKind.RecordField then
+                            if ccStableField arrN ast sym then rcvImmRecFld <- rcvImmRecFld + 1
+                            else rcvMutRecFld <- rcvMutRecFld + 1
+                        elif ak = NodeKind.Var then
+                            let decl = ast.Definition.[arrN].Idx - 1
+                            if decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Param then
+                                rcvBareParam <- rcvBareParam + 1
+                            elif decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Let then
+                                rcvLocalLet <- rcvLocalLet + 1
+                            else rcvOther <- rcvOther + 1
+                        else rcvOther <- rcvOther + 1
+                    else rcvOther <- rcvOther + 1
+                else rcvOther <- rcvOther + 1
+                // 4. OpenWorldFn vs InternalFn
+                let isClosedFn = ownFi >= 0 && ownFi < cMeta.Flags.Length && (cMeta.Flags.[ownFi] &&& 1) <> 0
+                if isClosedFn then internalFnCnt <- internalFnCnt + 1 else openWorldCnt <- openWorldCnt + 1
+                // 5. FnHasRequire vs FnNoRequire
+                if ownFi >= 0 && ownFi < fnHasReq.Length && fnHasReq.[ownFi] <> 0 then
+                    fnHasReqCnt <- fnHasReqCnt + 1
+                else
+                    fnNoReqCnt <- fnNoReqCnt + 1
+                // File & (file, fn) attribution
+                let ti = if validSite then tcAstTok ast site 0 else -1
+                let off = if ti >= 0 && ti < tok.Start.Length then tokStart tok ti else 0
+                let fIdx = if fileCnt > 0 then diagFindFileIdx off fileSpans fileCnt else 0
+                if fIdx >= 0 && fIdx < fileCounts.Length then
+                    fileCounts.[fIdx] <- fileCounts.[fIdx] + 1
+                if ownFi >= 0 && ownFi < fnCounts.Length then
+                    fnCounts.[ownFi] <- fnCounts.[ownFi] + 1
+                    if fnFileIdx.[ownFi] < 0 then fnFileIdx.[ownFi] <- fIdx
+        oi <- oi + 1
+    let buf : int array = Array.zeroCreate 2048
+    let pos : int array = Array.zeroCreate 1
+    let emitLine () : unit =
+        Console.writeln (bufToString buf pos.[0])
+        pos.[0] <- 0
+    bufEmitStr buf pos "pending-arrbounds: total="; bufEmitInt buf pos totArr
+    bufEmitStr buf pos " discharged="; bufEmitInt buf pos dischArr
+    bufEmitStr buf pos " pending="; bufEmitInt buf pos pendArr
+    emitLine ()
+    bufEmitStr buf pos "  buckets: Ge0Known="; bufEmitInt buf pos ge0Known
+    bufEmitStr buf pos " Ge0Missing="; bufEmitInt buf pos ge0Missing
+    bufEmitStr buf pos " | InLoop="; bufEmitInt buf pos inLoop
+    bufEmitStr buf pos " NonLoop="; bufEmitInt buf pos nonLoop
+    emitLine ()
+    bufEmitStr buf pos "  receiver: BareParamVar="; bufEmitInt buf pos rcvBareParam
+    bufEmitStr buf pos " ImmutableRecField="; bufEmitInt buf pos rcvImmRecFld
+    bufEmitStr buf pos " MutableRecField="; bufEmitInt buf pos rcvMutRecFld
+    bufEmitStr buf pos " LocalLetArray="; bufEmitInt buf pos rcvLocalLet
+    bufEmitStr buf pos " FixedSlotConstIdx="; bufEmitInt buf pos rcvFixedSlot
+    bufEmitStr buf pos " Other="; bufEmitInt buf pos rcvOther
+    emitLine ()
+    bufEmitStr buf pos "  fnScope: OpenWorldFn="; bufEmitInt buf pos openWorldCnt
+    bufEmitStr buf pos " InternalFn="; bufEmitInt buf pos internalFnCnt
+    bufEmitStr buf pos " | FnHasRequire="; bufEmitInt buf pos fnHasReqCnt
+    bufEmitStr buf pos " FnNoRequire="; bufEmitInt buf pos fnNoReqCnt
+    bufEmitStr buf pos " | AfterWriteOrCall="; bufEmitInt buf pos afterWriteCnt
+    bufEmitStr buf pos " BeforeWrite="; bufEmitInt buf pos beforeWriteCnt
+    emitLine ()
+    // Top 30 files (deterministic selection sort: descending count, tie-break ascending file index)
+    let fileUsed : bool array = Array.zeroCreate effFileCnt
+    let topFilesLim = if effFileCnt < 30 then effFileCnt else 30
+    Console.writeln "  top-30-files:"
+    let mutable rk = 0
+    while rk < topFilesLim do
+        invariant (0 <= rk && rk <= topFilesLim)
+        decreases (topFilesLim - rk)
+        let mutable bestIdx = -1
+        let mutable bestCnt = 0
+        let mutable fi2 = 0
+        while fi2 < effFileCnt do
+            invariant (0 <= fi2 && fi2 <= effFileCnt)
+            decreases (effFileCnt - fi2)
+            if not fileUsed.[fi2] && fileCounts.[fi2] > bestCnt then
+                bestCnt <- fileCounts.[fi2]
+                bestIdx <- fi2
+            fi2 <- fi2 + 1
+        if bestIdx >= 0 then
+            fileUsed.[bestIdx] <- true
+            let fPath = if bestIdx < filePaths.Length && filePaths.[bestIdx].Length > 0 then filePaths.[bestIdx] else "<input>"
+            bufEmitStr buf pos "    #"; bufEmitInt buf pos (rk + 1)
+            bufEmitStr buf pos " "; bufEmitInt buf pos bestCnt
+            bufEmitStr buf pos " "; bufEmitStr buf pos fPath
+            emitLine ()
+        rk <- rk + 1
+    // Top 40 (file, fn) hotspots
+    let fnUsed : bool array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
+    let topFnLim = if fnCnt < 40 then fnCnt else 40
+    Console.writeln "  top-40-hotspots:"
+    rk <- 0
+    while rk < topFnLim do
+        invariant (0 <= rk && rk <= topFnLim)
+        decreases (topFnLim - rk)
+        let mutable bestFn = -1
+        let mutable bestCnt = 0
+        let mutable fni = 0
+        while fni < fnCnt do
+            invariant (0 <= fni && fni <= fnCnt)
+            decreases (fnCnt - fni)
+            if not fnUsed.[fni] && fnCounts.[fni] > bestCnt then
+                bestCnt <- fnCounts.[fni]
+                bestFn <- fni
+            fni <- fni + 1
+        if bestFn >= 0 then
+            fnUsed.[bestFn] <- true
+            let fIdxB = fnFileIdx.[bestFn]
+            let fPath = if fIdxB >= 0 && fIdxB < filePaths.Length && filePaths.[fIdxB].Length > 0 then filePaths.[fIdxB] else "<input>"
+            let fnNameOff = if bestFn < sym.Core.Fn.NameOff.Length then sym.Core.Fn.NameOff.[bestFn] else 0
+            let fnNameLen = if bestFn < sym.Core.Fn.NameLen.Length then sym.Core.Fn.NameLen.[bestFn] else 0
+            let fnName = if fnNameLen > 0 && fnNameOff >= 0 && fnNameOff + fnNameLen <= src.Length then sliceStr src fnNameOff fnNameLen else "<anon>"
+            bufEmitStr buf pos "    #"; bufEmitInt buf pos (rk + 1)
+            bufEmitStr buf pos " "; bufEmitInt buf pos bestCnt
+            bufEmitStr buf pos " "; bufEmitStr buf pos fPath
+            bufEmitStr buf pos " :: "; bufEmitStr buf pos fnName
+            emitLine ()
+        rk <- rk + 1
+
 // TOML values come from the parsed manifest. Recover their source line only on error.
 let settingLocation (path: string) (section: string) (key: string) : string =
     if not (strEndsWith path ".fidproj") then path
@@ -821,7 +1076,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable emitIr = false
     let mutable checkOnly = false
     let mutable useSmt = false
-    let mutable noCache = false
+    let mutable noCache = configuredForallLimit () > 0
     let mutable lockedMode = false
     let mutable strictCi = false
     let mutable reportOpen = false
@@ -832,6 +1087,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable verifyForm = false
     let mutable shadowKernel = false
     let mutable dumpForm = false
+    let mutable dumpPendingArr = false
     let mutable foldMask = 255
     let mutable jobs = 1
     let mutable shardIdx = 0
@@ -960,6 +1216,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             i <- i + 1
         elif a = "--dump-form" then
             dumpForm <- true
+            i <- i + 1
+        elif a = "--dump-pending-arrbounds" then
+            dumpPendingArr <- true
             i <- i + 1
         elif a = "--fold-mask" && i + 1 < argv.Length then
             let ms = argv.[i + 1]
@@ -1510,7 +1769,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let rtTrust : int array = Array.zeroCreate (if fileCnt > 0 then fileCnt else 1)
                 if fileCnt > 0 && fileCnt <= filePaths.Length && fileCnt <= rtTrust.Length then
                     hostFillRuntimeTrust filePaths fileCnt rtTrust
-                let ccPool = ccPoolStoreCreate ()
+                let ccObsInit = if srcLen >= 524288 then srcLen / 96 else 4096
+                let ccCtInit = if srcLen >= 524288 then srcLen / 192 else 2048
+                let ccCertInit = if srcLen >= 524288 then srcLen / 64 else 4096
+                let ccPool = ccPoolStoreCreateSized ccObsInit ccCtInit ccCertInit
                 let fe =
                     runFrontendPipeline src st fileSpans fileCnt ccPool
                         { InPath = inPath
@@ -1601,6 +1863,8 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 if not exploratoryOpen && not emergencySkipProofs && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
                     ccRejectExtentConflicts tok ast sym st phgHdr phgObs isSourceLibCheckOnly
                     ccRejectFailedBounds tok ast sym st ccPool
+                if dumpPendingArr then
+                    dumpPendingArrBounds src tok ast ex sym st phgHdr phgObs ccPool filePaths fileSpans fileCnt
                 if target = CompileTarget.Mcu && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                     let badMcuN = checkMcuNoHeap phgHdr
                     if badMcuN >= 0 then
@@ -1613,8 +1877,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         Console.ewriteln "error[CCS8488] [KernelProofRejected]: --emit-rocq refused (compilation errors, violated obligations, saturation, or non-proved contracts present)"
                         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
-                    let diags = diagTableSoaCreate 256
-                    let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
+                    let reported = st.[stSlotIdx StateSlot.ErrCnt] + st.[stSlotIdx StateSlot.DiagCnt]
+                    let diagSpace = if reported >= 256 && reported <= DIAG_MAX_ROWS then reported else 256
+                    let diags = diagTableSoaCreate diagSpace
+                    let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags diagSpace
                     let ctUnknown = if stats.Length >= 35 then stats.[7] - stats.[33] - stats.[34] else stats.[7]
                     let reportOpenOnly =
                         checkOnly && reportOpen && not strictCi &&
@@ -1625,7 +1891,8 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         stats.[6] = 0 && (stats.Length < 35 || (stats.[33] = 0 && stats.[34] = 0)) &&
                         ctUnknown = st.[stSlotIdx StateSlot.ContractErr]
                     if jsonDiag then
-                        let jBuf : int array = Array.zeroCreate 65536
+                        let space = if dCnt > 0 && dCnt <= (ARENA_MAX_WORDS - 65536) / 1024 then 65536 + 1024 * dCnt else 65536
+                        let jBuf : int array = Array.zeroCreate (max 65536 space)
                         let jLen = diagRenderJson reportOpenOnly src sym st filePaths fileSpans fileCnt diags dCnt (if reportOpenOnly then 0 else st.[(stSlotIdx StateSlot.ErrCnt)]) stats jBuf
                         writeSaturationJson jBuf jLen sym.Journal phgHdr phgObs fe.Form fe.HasForm ccPool.LiveCerts timings
                     else
@@ -1701,6 +1968,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         bufEmitStr tb tp ") ntu="; bufEmitInt tb tp (tNtu - tContracts)
                         bufEmitStr tb tp "ms cacheSave="; bufEmitInt tb tp (tEnd - tNtu)
                         bufEmitStr tb tp "ms total="; bufEmitInt tb tp (tEnd - tStart); bufEmitStr tb tp "ms"
+                        if ast.Values.Length > 0 then
+                            let values = ast.Values.[0]
+                            bufEmitStr tb tp " phgValues="; bufEmitInt tb tp values.Used
+                            bufEmitStr tb tp " valueTableBytes="; bufEmitInt tb tp ((values.Rows.Length + values.Slots.Length) * 8)
                         Console.ewriteln (bufToString tb tp.[0])
                     if jsonDiag then
                         let jBuf : int array = Array.zeroCreate 65536
@@ -2784,7 +3055,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                 if failed = 0 then 0 else 1
 
 let printHelp () : unit =
-    Console.writeln "clef 0.7.0.3 - Pure-Clef Native Toolchain (zero .NET)"
+    Console.writeln "clef 0.7.0.4 - Pure-Clef Native Toolchain (zero .NET)"
     Console.writeln "Usage:"
     Console.writeln "  clef --version | --help"
     Console.writeln "  clef new [--lib|--bin] <name>"
@@ -2833,7 +3104,7 @@ let dispatchCli (argv: string array) : int =
         if sub = "__cgu-worker" then
             cmdCguWorker argv 1
         elif sub = "--version" || sub = "-V" then
-            Console.writeln "clef 0.7.0.3 (pure-Clef native toolchain, zero-.NET)"
+            Console.writeln "clef 0.7.0.4 (pure-Clef native toolchain, zero-.NET)"
             0
         elif sub = "--help" || sub = "-h" then
             printHelp ()

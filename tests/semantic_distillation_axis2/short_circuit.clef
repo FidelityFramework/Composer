@@ -1,0 +1,20 @@
+/// @spec-test: rule.prove.obligation@0039
+module Fixture
+
+let inlineCase (x: int) (n: int) : int =
+    if x < 9223372036854775807 && x + 1 < n then
+        prove (x < n)
+        1
+    else 0
+
+// Extracted
+let extract (x: int) (n: int) : bool =
+    x < 9223372036854775807 && x + 1 < n
+
+let helperCase (x: int) (n: int) : int =
+    if extract x n then
+        prove (x < n)
+        1
+    else 0
+
+let main () : int = 0

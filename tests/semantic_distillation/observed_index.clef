@@ -1,0 +1,19 @@
+/// @spec-test: rule.index.required@0062, rule.saturation.identity@0239
+module Fixture
+
+type Table = { Off: int array; Len: int array }
+
+let read (a: int array) (pStart: int) (p: int) : int =
+    if pStart + p >= 0 && pStart + p < a.Length then a.[pStart + p] else 0
+
+let scan (t: Table) (pStart: int) (pCnt: int) : int =
+    let mutable p = 0
+    let mutable result = 0
+    while p < pCnt && pStart + p >= 0 && pStart + p < t.Off.Length && pStart + p < t.Len.Length do
+        let off = t.Off.[pStart + p]
+        let len = t.Len.[pStart + p]
+        result <- off + len
+        p <- p + 1
+    result
+
+let main () : int = 0

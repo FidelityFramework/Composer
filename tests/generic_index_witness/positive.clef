@@ -1,0 +1,21 @@
+/// @spec-test: rule.index.required@0062, rule.require.premise@0038, rule.saturation.identity@0239, rule.element-assignment.partial@0062, rule.constraint.equality.met@0113, rule.constraint.comparison.met@0113
+module GenericBounds
+
+let head<'T> (a: 'T array) : 'T =
+    require (a.Length > 0)
+    a.[0]
+
+let replace<'T> (a: 'T array) (x: 'T) : unit =
+    require (a.Length > 0)
+    a.[0] <- x
+
+let same<'T when 'T : equality> (a: 'T array) (x: 'T) : bool =
+    require (a.Length > 0)
+    a.[0] = x
+
+let ordered<'T when 'T : comparison> (a: 'T array) : bool =
+    require (a.Length > 1)
+    a.[0] <= a.[1]
+
+let main () : int =
+    if head [true] then head [3] else 0

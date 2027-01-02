@@ -1,0 +1,8 @@
+/// @spec-test: rule.index.required@0062, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let bad (a: int array) (r: int) : int =
+    require (r > 0)
+    if r * 4 < a.Length then a.[r * 4] else 0
+
+let main () : int = 0

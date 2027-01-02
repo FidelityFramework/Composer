@@ -1,0 +1,27 @@
+/// @spec-test: rule.saturation.identity@0239, rule.mutable-storage.reads-same-value@0040, rule.prove.obligation@0039
+module Fixture
+
+type Cell = { mutable N: int }
+
+let reset (cell: Cell) : int =
+    cell.N <- 0
+    2
+
+let inlineCase () : int =
+    let cell = { N = 7 }
+    let left = cell.N + 1
+    let right = reset cell
+    let total = left + right
+    prove (total = cell.N + 3)
+    total
+
+// Extracted
+let add (left: int) (right: int) : int = left + right
+
+let helperCase () : int =
+    let cell = { N = 7 }
+    let total = add (cell.N + 1) (reset cell)
+    prove (total = cell.N + 3)
+    total
+
+let main () : int = 0

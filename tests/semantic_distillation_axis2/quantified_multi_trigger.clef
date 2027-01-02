@@ -1,0 +1,19 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039, rule.require.premise@0038, rule.ensure.obligation@0038, rule.index.required@0062
+module Fixture
+
+let inlineCase (a: int array) (b: int array) (c: int array) : int =
+    require (a.Length = 4 && b.Length = 4 && c.Length = 4)
+    require (for i in 0 .. 3 -> a.[i] >= 0 && b.[i] <= 9)
+    prove (a.[1] >= 0 && b.[2] <= 9)
+    0
+
+// Extracted
+let small (n: int) : bool = n <= 9
+
+let helperCase (a: int array) (b: int array) (c: int array) : int =
+    require (a.Length = 4 && b.Length = 4 && c.Length = 4)
+    require (for i in 0 .. 3 -> a.[i] >= 0 && small b.[i])
+    prove (b.[2] <= 9 && a.[1] >= 0)
+    0
+
+let main () : int = 0

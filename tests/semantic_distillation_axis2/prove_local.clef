@@ -1,0 +1,20 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+let inlineCase (x: int) : int =
+    require (0 <= x && x < 100)
+    prove let next = x + 1
+    prove (next > x)
+    0
+
+// Extracted
+let bump (x: int) : int =
+    x + 1
+
+let helperCase (x: int) : int =
+    require (0 <= x && x < 100)
+    prove let next = bump x
+    prove (next > x)
+    0
+
+let main () : int = 0

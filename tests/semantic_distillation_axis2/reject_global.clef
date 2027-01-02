@@ -1,0 +1,21 @@
+/// @spec-test: rule.index.required@0062, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+let mutable cursor = 0
+
+let inlineCase (a: int array) : int =
+    if cursor >= 0 && cursor < a.Length then
+        cursor <- -1
+        a.[cursor]
+    else 0
+
+// Extracted
+let invalidate () : unit = cursor <- -1
+
+let helperCase (a: int array) : int =
+    if cursor >= 0 && cursor < a.Length then
+        invalidate ()
+        a.[cursor]
+    else 0
+
+let main () : int = 0

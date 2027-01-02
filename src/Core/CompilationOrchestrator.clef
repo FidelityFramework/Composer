@@ -23,7 +23,10 @@ open PHG.PhgCertEmitted
 open PHG.PhgFswStores
 open Clef.Compiler.Service.Baker.FormBuilder
 open Clef.Compiler.Service.Baker.PhgBuilder
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticPaths
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
 open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
@@ -369,8 +372,8 @@ type FrontendPipelineOptions : struct =
       KnownCnt: int }
 
 let literal SHARD_RESULT_V2_MAGIC = 0x3244525346454C43 // "CLFSHRD2" (versioned + 256-bit digest + bound CertBufSoA)
-let literal SHARD_RESULT_V2_VER = 2
-let literal SHARD_RESULT_HDR_WORDS = 29
+let literal SHARD_RESULT_VERSION = 4
+let literal SHARD_RESULT_HDR_WORDS = 30
 let literal SHARD_BIND_STRIDE = 6
 
 /// Capture the shared input before any partition mutates a standing. Source
@@ -401,9 +404,301 @@ let shardProofInput (opts: FrontendPipelineOptions) (src: int array) (ast: AstSo
         i <- i + 1
     inputs.[0]
 
+/// -2 selects all premises of a cached function. -1 omits one side of
+/// a live bound, whose other side must identify a concrete premise.
+/// @spec-rule: rule.saturation.dependencies@0239
+let shardLinkValid (owner: int) (first: int) (second: int) (fns: int) : bool =
+    if owner = 0 then first = -1 && second = -1
+    elif owner < 1 || owner > fns then false
+    elif first = -2 then second = -1
+    else first >= -1 && second >= -1 && (first >= 0 || second >= 0) &&
+         first < COND_PREM_MAX_ROWS && second < COND_PREM_MAX_ROWS
+
+let literal SHARD_PATH_STRIDE = 5
+
+/// Emit the worker's projection DAG in dependency order. Other semantic
+/// values remain local to the worker. A negative start measures the section.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+let shardPathDictionary (ast: AstSoA) (words: int array) (start: int) : int =
+    let table = ast.Values.[0]
+    let mutable row = 0
+    let mutable count = 0
+    while row >= 0 && row < table.Used && row < table.Rows.Length / 4 && count >= 0 do
+        decreases (table.Used - row)
+        let off = 4 * row
+        let tag = table.Rows.[off]
+        if tag = SD_PATH_STEP || tag = SD_PATH_LEAF || tag = SD_PATH_SUM then
+            let dest = start + count * SHARD_PATH_STRIDE
+            if start < 0 then count <- count + 1
+            elif dest >= 0 && dest <= words.Length - SHARD_PATH_STRIDE then
+                words.[dest] <- phgValueBase () + row + 1
+                Array.blit table.Rows off words (dest + 1) 4
+                count <- count + 1
+            else count <- -1
+        row <- row + 1
+    if row = table.Used then count else -1
+
+let shardPathOffset (words: int array) (start: int) (count: int) (key: int) : int =
+    let mutable lo = 0
+    let mutable hi = count
+    let mutable found = -1
+    while lo >= 0 && lo < hi && found < 0 do
+        let mid = lo + (hi - lo) / 2
+        let slot = start + mid * SHARD_PATH_STRIDE
+        if slot < 0 || slot > words.Length - SHARD_PATH_STRIDE then hi <- 0
+        elif words.[slot] = key then found <- slot
+        elif words.[slot] < key then lo <- mid + 1
+        else hi <- mid
+    found
+
+/// Reuse the private input buffer after its digest and revision check.
+/// Each validated row now carries its terminal receiver type and local key.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.revision@0239
+let shardResolvePaths (ast: AstSoA) (sym: SymStore) (words: int array) (start: int) (count: int) (limit: int) : bool =
+    let mutable valid = start >= 0 && start <= limit && limit <= words.Length &&
+                        count >= 0 && count <= (limit - start) / SHARD_PATH_STRIDE
+    let mutable prev = phgValueBase ()
+    let mutable i = 0
+    while valid && i < count do
+        decreases (count - i)
+        let at = start + i * SHARD_PATH_STRIDE
+        if at < 0 || at > words.Length - SHARD_PATH_STRIDE then valid <- false
+        else
+            let tag = words.[at + 1]
+            let ty = words.[at + 2]
+            let field = words.[at + 3]
+            let remote = words.[at + 4]
+            let childAt = if remote = 0 then -1 else shardPathOffset words start i remote
+            let child = if childAt >= 0 && childAt <= words.Length - SHARD_PATH_STRIDE then words.[childAt + 4] else 0
+            let terminal = if childAt >= 0 && childAt <= words.Length - SHARD_PATH_STRIDE then words.[childAt + 1] else -1
+            valid <- words.[at] > prev && words.[at] < -1 && (remote = 0 || child <> 0)
+            prev <- words.[at]
+            let mutable local = 0
+            if valid && tag = SD_PATH_SUM && ty = 0 then
+                local <- sdSumPath ast field child
+            elif valid && (child = 0 || sdPart ast child 0 = SD_PATH_STEP) then
+                let slot = sdProjectMember sym ty field
+                if tag = SD_PATH_STEP && slot >= 0 && slot < sym.Core.RecFld.Ty.Length then
+                    let nextTy = sym.Core.RecFld.Ty.[slot]
+                    if classifyType nextTy = TypeKind.Record && (child = 0 || sdPart ast child 1 = nextTy) then
+                        local <- phgInternValue ast.Values SD_PATH_STEP ty field child
+                        words.[at + 1] <- if child = 0 then nextTy else terminal
+                elif tag = SD_PATH_LEAF && (child = 0 || terminal = ty) then
+                    local <- sdLeafPath ast sym child ty field
+            valid <- valid && local <> 0
+            words.[at + 4] <- local
+        i <- i + 1
+    valid
+
+/// @spec-rule: rule.saturation.identity@0239, rule.index.required@0062
+let shardResolvePathRef (ast: AstSoA) (words: int array) (start: int) (count: int) (refAt: int) (tag: int) : bool =
+    if refAt < 0 || refAt >= words.Length then false
+    else
+        let offset = shardPathOffset words start count words.[refAt]
+        if offset < 0 || offset > words.Length - SHARD_PATH_STRIDE then false
+        else
+            let key = words.[offset + 4]
+            if sdPart ast key 0 <> tag then false
+            else
+                words.[refAt] <- key
+                true
+
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+let shardParameterType (ast: AstSoA) (ex: int array) (sym: SymStore) (fi: int) (pos: int) : int =
+    if fi < 0 || fi >= sym.Core.Fn.ParamCnt.Length || fi >= sym.Core.Fn.ParamStart.Length ||
+       pos < 0 || pos >= sym.Core.Fn.ParamCnt.[fi] then -1
+    else
+        let start = sym.Core.Fn.ParamStart.[fi]
+        if start < 0 || start >= ex.Length || pos >= ex.Length - start then -1
+        else
+            let node = ex.[start + pos]
+            if node >= 0 && node < ast.Ty.Length then ast.Ty.[node].Idx else -1
+
+/// @spec-rule: rule.saturation.dependencies@0239, rule.index.required@0062
+let shardResolvePremise (ast: AstSoA) (ex: int array) (sym: SymStore) (words: int array) (start: int) (count: int) (fi: int) (at: int) : bool =
+    if at < 0 || at > words.Length - COND_PREM_STRIDE || fi < 0 || fi >= sym.Core.Fn.ParamCnt.Length then false
+    else
+        let kind = words.[at]
+        let sum = kind = int CondPremKind.RecFldSumLeLen
+        let field = kind = int CondPremKind.RecFldLtLen
+        let receiver = words.[at + 1]
+        let a = words.[at + 2]
+        let b = words.[at + 3]
+        let scalar = shardParameterType ast ex sym fi a = int PrimType.Int
+        let pair = scalar && shardParameterType ast ex sym fi b = int PrimType.Int
+        if not (pkMagnitudeWithin words.[at + 4] PK_SAFE_SUM) then false
+        elif kind = int CondPremKind.GeZero then receiver = -1 && scalar && b = -1
+        elif sum || field then
+            // A constant length is the nonnegative index upper bound plus one.
+            let validArgs = if sum then pair else scalar || (a = -1 && words.[at + 4] > 0)
+            if not validArgs || not (shardResolvePathRef ast words start count (if sum then at + 1 else at + 3) (if sum then SD_PATH_SUM else SD_PATH_LEAF)) then false
+            else
+                let r = if sum then sdSumReceiver ast words.[at + 1] else receiver
+                let path = if sum then sdSumProjection ast words.[at + 1] else words.[at + 3]
+                let ty = shardParameterType ast ex sym fi r
+                ty >= 0 && sdPathLeafSlot ast sym ty path >= 0
+        else
+            let ty = shardParameterType ast ex sym fi receiver
+            ty >= 0 && isContiguousTy ty &&
+            ((kind = int CondPremKind.ArrMinLen && a = -1 && b = -1) ||
+             ((kind = int CondPremKind.LtLen || kind = int CondPremKind.LeLen) && scalar && b = -1) ||
+             (kind = int CondPremKind.SumLeLen && pair))
+
+/// A conditional link names one or two specific rows in the owner's premise
+/// table. Edge numbers are local to a worker, premise numbers are local to a
+/// function. Only the former change when the coordinator appends a partition.
+/// @spec-rule: rule.saturation.dependencies@0239, rule.saturation.closure@0239
+let shardWriteConditions (cond: CondIndex) (words: int array) (start: int) : int =
+    let ep = cond.EdgePrems
+    let snaps = cond.CallSnaps
+    let mutable pos = start
+    if pos >= 0 && pos <= words.Length - 2 then
+        words.[pos] <- ep.Count
+        words.[pos + 1] <- snaps.SnapCnt
+        pos <- pos + 2
+    let mutable i = 0
+    while i >= 0 && i < ep.Count && i < ep.EdgeIdx.Length && i < ep.CalleePrem.Length && i < ep.Kind.Length && i < ep.CallerPrem.Length && pos >= 0 && pos <= words.Length - 4 do
+        words.[pos] <- ep.EdgeIdx.[i]
+        words.[pos + 1] <- ep.CalleePrem.[i]
+        words.[pos + 2] <- ep.Kind.[i]
+        words.[pos + 3] <- ep.CallerPrem.[i]
+        pos <- pos + 4
+        i <- i + 1
+    i <- 0
+    while i >= 0 && i < snaps.SnapCnt && i < snaps.EdgeIdx.Length && i < snaps.ArgStart.Length && i < snaps.ArgCnt.Length && pos >= 0 && pos <= words.Length - 2 do
+        let count = snaps.ArgCnt.[i]
+        let baseArg = snaps.ArgStart.[i]
+        words.[pos] <- snaps.EdgeIdx.[i]
+        words.[pos + 1] <- count
+        pos <- pos + 2
+        if count >= 0 && count <= (words.Length - pos) / 9 then
+            Array.blit snaps.SameParam baseArg words (pos + 0 * count) count
+            Array.blit snaps.BaseParam baseArg words (pos + 1 * count) count
+            Array.blit snaps.BaseOff baseArg words (pos + 2 * count) count
+            Array.blit snaps.Flags baseArg words (pos + 3 * count) count
+            Array.blit snaps.Lo baseArg words (pos + 4 * count) count
+            Array.blit snaps.Hi baseArg words (pos + 5 * count) count
+            Array.blit snaps.LtRcvArg baseArg words (pos + 6 * count) count
+            Array.blit snaps.LtFldIdx baseArg words (pos + 7 * count) count
+            Array.blit snaps.LtDelta baseArg words (pos + 8 * count) count
+            pos <- pos + 9 * count
+        i <- i + 1
+    pos
+
+/// Validate the complete variable-length section before importing any rows.
+/// @spec-rule: rule.saturation.closure@0239
+let shardConditionsEnd (sym: SymStore) (ex: int array) (edgeStart: int) (fns: int) (words: int array) (start: int) (limit: int) (edges: int) (ast: AstSoA) (dictionary: int) (paths: int) : int =
+    if start < 0 || limit < 2 || limit > words.Length || start > limit - 2 then -1
+    else
+        let ep = words.[start]
+        let snaps = words.[start + 1]
+        let mutable pos = start + 2
+        let mutable valid = edgeStart >= 0 && edgeStart <= start && edges >= 0 && edges <= (start - edgeStart) / 4 &&
+                            ep >= 0 && ep <= (limit - pos) / 4 && snaps >= 0 && snaps <= edges
+        let mutable i = 0
+        let mutable previous = -1
+        let mutable prem = -1
+        while valid && i < ep && pos >= 0 && pos <= limit - 4 do
+            let edge = words.[pos]
+            let pi = words.[pos + 1]
+            let kind = words.[pos + 2]
+            let dep = words.[pos + 3]
+            valid <- edge >= 0 && edge < edges && edge >= previous && pi >= 0 &&
+                     (if edge = previous then pi = prem + 1 else pi = 0) &&
+                     ((kind = 1 && dep >= 0) || ((kind = 0 || kind = 2) && dep = -1))
+            previous <- edge
+            prem <- pi
+            pos <- pos + 4
+            i <- i + 1
+        valid <- valid && i = ep
+        previous <- -1
+        i <- 0
+        while valid && i < snaps && pos >= 0 && pos <= limit - 2 do
+            let edge = words.[pos]
+            let count = words.[pos + 1]
+            valid <- edge > previous && edge < edges && count >= 0 && count <= (limit - pos - 2) / 9
+            let edgeAt = if valid then edgeStart + edge * 4 else -1
+            let mutable caller = -1
+            let mutable callee = -1
+            if edgeAt < 0 || edgeAt < edgeStart || edgeAt > start - 4 || edgeAt > words.Length - 4 then valid <- false
+            else
+                caller <- words.[edgeAt]
+                callee <- words.[edgeAt + 1]
+                let site = words.[edgeAt + 2] - 1
+                valid <- valid && words.[edgeAt + 3] = -3 && caller >= 0 && caller < fns && callee >= 0 && callee < fns &&
+                         callee < sym.Core.Fn.ParamCnt.Length && count = sym.Core.Fn.ParamCnt.[callee] &&
+                         site >= 0 && site < ast.Kind.Length && site < ast.F3.Length && site < ast.F5.Length &&
+                         site < ast.Owner.Length && ast.Kind.[site] = NodeKind.Call &&
+                         ast.F3.[site].Idx = count && ast.F5.[site] = callee && ast.Owner.[site] = caller
+            previous <- edge
+            let mutable arg = 0
+            while valid && arg < count do
+                decreases (count - arg)
+                let slot = pos + 2 + arg
+                let fieldAt = slot + 7 * count
+                if slot < 0 || slot >= words.Length || count < 0 || count > (words.Length - slot - 1) / 8 ||
+                   fieldAt < 0 || fieldAt >= words.Length || slot + 8 * count >= words.Length then valid <- false
+                else
+                    let same = words.[slot]
+                    let baseArg = words.[slot + count]
+                    let off = words.[slot + 2 * count]
+                    let flags = words.[slot + 3 * count]
+                    let lo = words.[slot + 4 * count]
+                    let hi = words.[slot + 5 * count]
+                    let receiver = words.[slot + 6 * count]
+                    let delta = words.[slot + 8 * count]
+                    let ty = shardParameterType ast ex sym callee arg
+                    let scalar = ty = int PrimType.Int
+                    valid <- ty >= 0 && (same = -1 || shardParameterType ast ex sym caller same = ty) &&
+                             ((baseArg = -1 && off = 0) || (scalar && shardParameterType ast ex sym caller baseArg = int PrimType.Int && pkMagnitudeWithin off PK_SAFE_SUM)) &&
+                             (flags = 0 || (scalar && flags >= 1 && flags <= 3) || (flags = 4 && isContiguousTy ty && lo > 0)) &&
+                             ((flags &&& 5) <> 0 || lo = 0) && ((flags &&& 2) <> 0 || hi = 0) && (flags <> 3 || lo <= hi)
+                    if valid && receiver = -1 then valid <- words.[fieldAt] = -1 && delta = 0
+                    elif valid then
+                        let recvTy = shardParameterType ast ex sym callee receiver
+                        valid <- scalar && receiver >= 0 && receiver < count && receiver <> arg && recvTy >= 0 && delta <= 0 &&
+                                 (if words.[fieldAt] = -1 then isContiguousTy recvTy && delta = -1
+                                  else shardResolvePathRef ast words dictionary paths fieldAt SD_PATH_LEAF &&
+                                       sdPathLeafSlot ast sym recvTy words.[fieldAt] >= 0)
+                arg <- arg + 1
+            if valid then pos <- pos + 2 + count * 9
+            i <- i + 1
+        if valid && i = snaps then pos else -1
+
+let shardImportConditions (cond: CondIndex) (words: int array) (start: int) (limit: int) (edgeBase: int) : bool =
+    let snaps = cond.CallSnaps
+    let mutable pos = start + 2
+    let mutable valid = start >= 0 && start <= limit - 2 && limit <= words.Length
+    let mutable i = 0
+    while valid && i < words.[start] && pos >= 0 && pos <= limit - 4 do
+        let before = cond.EdgePrems.Count
+        condEdgePremPush cond.EdgePrems (edgeBase + words.[pos]) words.[pos + 1] words.[pos + 2] words.[pos + 3]
+        valid <- cond.EdgePrems.Count = before + 1
+        pos <- pos + 4
+        i <- i + 1
+    i <- 0
+    while valid && i < words.[start + 1] && pos >= 0 && pos <= limit - 2 do
+        let count = words.[pos + 1]
+        let baseArg = condCallSnapReserve snaps (edgeBase + words.[pos]) count
+        pos <- pos + 2
+        valid <- baseArg >= 0 && count >= 0 && count <= (limit - pos) / 9
+        if valid then
+            Array.blit words (pos + 0 * count) snaps.SameParam baseArg count
+            Array.blit words (pos + 1 * count) snaps.BaseParam baseArg count
+            Array.blit words (pos + 2 * count) snaps.BaseOff baseArg count
+            Array.blit words (pos + 3 * count) snaps.Flags baseArg count
+            Array.blit words (pos + 4 * count) snaps.Lo baseArg count
+            Array.blit words (pos + 5 * count) snaps.Hi baseArg count
+            Array.blit words (pos + 6 * count) snaps.LtRcvArg baseArg count
+            Array.blit words (pos + 7 * count) snaps.LtFldIdx baseArg count
+            Array.blit words (pos + 8 * count) snaps.LtDelta baseArg count
+            pos <- pos + count * 9
+        i <- i + 1
+    valid && pos = limit
+
 let writeShardResultFile
     (path: string) (shardIdx: int) (shardCnt: int) (input: PhgProofInput) (fnCnt: int) (obCntBefore: int) (obStatusBefore: int array)
-    (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (fnHasCheck: int array) : bool =
+    (ast: AstSoA) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (fnHasCheck: int array) : bool =
     require (st.Length >= 64 && phgHdr.Length >= 32 && ccPool.Raw.Length >= CC_POOL_LEN)
     if path.Length = 0 || not (phgFrontierClosed sym.Journal && phgDependenciesClosed sym.Journal) ||
        sym.Journal.State.[5] <> 0 || phgHdr.[phgHdrSlot PhgHdrSlot.SatCnt] <> 0 then false
@@ -474,14 +769,20 @@ let writeShardResultFile
         let spCnt = if ledger.SitePremTop.Length >= 1 && ledger.SitePremTop.[0] > 0 && ledger.SitePremTop.[0] <= ledger.SitePremPool.Length then ledger.SitePremTop.[0] else 0
         let certWireWords = phgCertWireRequiredWords ledger.Buf spCnt
         let inputLen = phgInputLength input
+        let cond = ccPool.Conditions.[0]
+        let paths = shardPathDictionary ast input.ProofWords (-1)
+        // The dictionary precedes the obligation rows. Only the trailing
+        // edge and snapshot section is measured by shardWriteConditions.
+        let dictionaryWords = paths * SHARD_PATH_STRIDE
+        let evidenceWords = 2 + cond.EdgePrems.Count * 4 + cond.CallSnaps.SnapCnt * 2 + cond.CallSnaps.ArgTot * 9
         let payloadWords =
-            SHARD_RESULT_HDR_WORDS + inputLen + obUpdCnt * 4 + obNewCnt * 9 + ctLim * 8 +
+            evidenceWords + SHARD_RESULT_HDR_WORDS + inputLen + dictionaryWords + obUpdCnt * 6 + obNewCnt * 11 + ctLim * 8 +
             condFnCnt * 3 + premiseWords + ceLim * 4 + diagLim * 4 + hcCnt +
             (obBindCnt + ctBindCnt) * SHARD_BIND_STRIDE + certWireWords
         let totalWords = payloadWords + FREEZE_DIGEST_WORDS
         let words : int array = Array.zeroCreate (max 0 totalWords)
         words.[0] <- SHARD_RESULT_V2_MAGIC
-        words.[1] <- SHARD_RESULT_V2_VER
+        words.[1] <- SHARD_RESULT_VERSION
         words.[2] <- shardIdx
         words.[3] <- shardCnt
         words.[4] <- st.[(stSlotIdx StateSlot.ErrCnt)]
@@ -512,22 +813,26 @@ let writeShardResultFile
             words.[28] <- sym.Journal.State.[PHG_INC_CDCL]
         if inputLen > 0 && payloadWords >= SHARD_RESULT_HDR_WORDS + inputLen && words.Length >= SHARD_RESULT_HDR_WORDS + inputLen then
             Array.blit input.ProofWords 0 words SHARD_RESULT_HDR_WORDS inputLen
-        let mutable pos = SHARD_RESULT_HDR_WORDS + inputLen
+        words.[29] <- paths
+        let pathsWritten = shardPathDictionary ast words (SHARD_RESULT_HDR_WORDS + inputLen)
+        let mutable pos = SHARD_RESULT_HDR_WORDS + inputLen + dictionaryWords
         oi <- 0
         while oi < obPreLim do
             let stV = int phgObs.Status.[oi] ||| (phgObs.IndexSign.[oi] <<< 5)
             let lkV = if oi < ccPool.Conditions.[0].Links.Length then ccPool.Conditions.[0].Links.[oi] else 0
             let stChg = stV <> obStatusBefore.[oi]
-            if (stChg || lkV <> 0) && pos + 4 <= payloadWords then
+            if (stChg || lkV <> 0) && pos >= 0 && pos <= words.Length - 6 && pos <= payloadWords - 6 then
                 words.[pos] <- oi
                 words.[pos + 1] <- if stChg then stV else -1
                 words.[pos + 2] <- lkV
                 words.[pos + 3] <- phgObs.IndexUpper.[oi]
-                pos <- pos + 4
+                words.[pos + 4] <- if lkV <> 0 then cond.LinkPrem1.[oi] else -1
+                words.[pos + 5] <- if lkV <> 0 then cond.LinkPrem2.[oi] else -1
+                pos <- pos + 6
             oi <- oi + 1
         let mutable ni = obPreLim
         while ni < obLim do
-            if pos + 9 <= payloadWords && ni < phgObs.Site.Length then
+            if pos >= 0 && pos <= words.Length - 11 && pos <= payloadWords - 11 && ni < phgObs.Site.Length then
                 let lkN = if ni < ccPool.Conditions.[0].Links.Length then ccPool.Conditions.[0].Links.[ni] else 0
                 words.[pos + 0] <- phgObs.Site.[ni].Idx
                 words.[pos + 1] <- int phgObs.Kind.[ni]
@@ -538,11 +843,13 @@ let writeShardResultFile
                 words.[pos + 6] <- lkN
                 words.[pos + 7] <- phgObs.IndexSign.[ni]
                 words.[pos + 8] <- phgObs.IndexUpper.[ni]
-                pos <- pos + 9
+                words.[pos + 9] <- if lkN <> 0 then cond.LinkPrem1.[ni] else -1
+                words.[pos + 10] <- if lkN <> 0 then cond.LinkPrem2.[ni] else -1
+                pos <- pos + 11
             ni <- ni + 1
         let mutable ci = 0
         while ci < ctLim do
-            if pos + 8 <= payloadWords then
+            if pos >= 0 && pos <= words.Length - 8 && pos <= payloadWords - 8 then
                 let pk = phgCts.Rows.Packed.[ci]
                 words.[pos + 0] <- phgCts.Rows.Owner.[ci].Idx
                 words.[pos + 1] <- phgCts.Rows.Clause.[ci].Idx
@@ -576,7 +883,7 @@ let writeShardResultFile
             fi <- fi + 1
         let mutable ei = 0
         while ei < ceLim do
-            if pos + 4 <= payloadWords then
+            if pos >= 0 && pos <= words.Length - 4 && pos <= payloadWords - 4 then
                 words.[pos + 0] <- cEdge.CallerFi.[ei]
                 words.[pos + 1] <- cEdge.CalleeFi.[ei]
                 words.[pos + 2] <- cEdge.CallSiteNid.[ei]
@@ -586,7 +893,7 @@ let writeShardResultFile
         let _sDiag = sym.Ext.Diag
         let mutable di = 0
         while di < diagLim do
-            if pos + 4 <= payloadWords then
+            if pos >= 0 && pos <= words.Length - 4 && pos <= payloadWords - 4 then
                 words.[pos + 0] <- _sDiag.Off.[di]
                 words.[pos + 1] <- _sDiag.Len.[di]
                 words.[pos + 2] <- _sDiag.CodeId.[di]
@@ -599,13 +906,16 @@ let writeShardResultFile
                 words.[pos] <- hi
                 pos <- pos + 1
             hi <- hi + 1
+        let evidenceEnd = pos + evidenceWords
+        pos <- shardWriteConditions cond words pos
+        let complete = pos = evidenceEnd
         // Emit obligation cert bindings (`obBindCnt * 6` words)
         let mutable obBWritten = 0
         oi <- 0
         while oi < obPreLim do
             let stV = int phgObs.Status.[oi] ||| (phgObs.IndexSign.[oi] <<< 5)
             let stChg = stV <> obStatusBefore.[oi]
-            if stChg && (phgObs.Status.[oi] = ObligationStatus.Static || phgObs.Status.[oi] = ObligationStatus.Solver) && pos + SHARD_BIND_STRIDE <= payloadWords then
+            if stChg && (phgObs.Status.[oi] = ObligationStatus.Static || phgObs.Status.[oi] = ObligationStatus.Solver) && pos >= 0 && pos <= words.Length - SHARD_BIND_STRIDE && pos <= payloadWords - SHARD_BIND_STRIDE then
                 words.[pos + 0] <- oi
                 words.[pos + 1] <- if oi < ledger.ObsCertIdx.Length then ledger.ObsCertIdx.[oi].Idx else -1
                 words.[pos + 2] <- if oi < ledger.ObsPremHash.Length then ledger.ObsPremHash.[oi] else 0
@@ -617,7 +927,7 @@ let writeShardResultFile
             oi <- oi + 1
         ni <- obPreLim
         while ni < obLim do
-            if (phgObs.Status.[ni] = ObligationStatus.Static || phgObs.Status.[ni] = ObligationStatus.Solver) && pos + SHARD_BIND_STRIDE <= payloadWords then
+            if (phgObs.Status.[ni] = ObligationStatus.Static || phgObs.Status.[ni] = ObligationStatus.Solver) && pos >= 0 && pos <= words.Length - SHARD_BIND_STRIDE && pos <= payloadWords - SHARD_BIND_STRIDE then
                 words.[pos + 0] <- ni
                 words.[pos + 1] <- if ni < ledger.ObsCertIdx.Length then ledger.ObsCertIdx.[ni].Idx else -1
                 words.[pos + 2] <- if ni < ledger.ObsPremHash.Length then ledger.ObsPremHash.[ni] else 0
@@ -632,7 +942,7 @@ let writeShardResultFile
         ci <- 0
         while ci < ctLim do
             let dis = phgContractDischarge phgCts ci
-            if (dis = int ContractDischarge.Proved || dis = int ContractDischarge.Kernel || dis = int ContractDischarge.Product) && pos + SHARD_BIND_STRIDE <= payloadWords then
+            if (dis = int ContractDischarge.Proved || dis = int ContractDischarge.Kernel || dis = int ContractDischarge.Product) && pos >= 0 && pos <= words.Length - SHARD_BIND_STRIDE && pos <= payloadWords - SHARD_BIND_STRIDE then
                 words.[pos + 0] <- ci
                 words.[pos + 1] <- if ci < ledger.CtCertIdx.Length then ledger.CtCertIdx.[ci].Idx else -1
                 words.[pos + 2] <- if ci < ledger.CtPremHash.Length then ledger.CtPremHash.[ci] else 0
@@ -643,7 +953,7 @@ let writeShardResultFile
                 ctBWritten <- ctBWritten + 1
             ci <- ci + 1
         let wAfterCert = phgCertWireWrite ledger.Buf ledger.SitePremPool spCnt words pos
-        if wAfterCert <> payloadWords || obBWritten <> obBindCnt || ctBWritten <> ctBindCnt then false
+        if paths < 0 || pathsWritten <> paths || not complete || pos < 0 || wAfterCert <> payloadWords || obBWritten <> obBindCnt || ctBWritten <> ctBindCnt then false
         else
             let dig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
             phgDigest256Words words 0 payloadWords dig
@@ -657,12 +967,12 @@ let writeShardResultFile
 /// decoding certificates or applying any worker standing. Missing data or any 1-bit flip fails closed!
 /// Writes `[0]=obBindOff, [1]=ctBindOff, [2]=certWireOff, [3]=payloadEnd` into `layoutOut`.
 /// @spec-rule: rule.saturation.revision@0239, rule.saturation.incomplete@0239
-let shardRowsValid (words: int array) (size: int) (idx: int) (workers: int) (input: PhgProofInput) (obCount: int) (nodes: int) (fns: int) (layoutOut: int array) : bool =
+let shardRowsValid (words: int array) (size: int) (idx: int) (workers: int) (input: PhgProofInput) (obCount: int) (nodes: int) (fns: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (layoutOut: int array) : bool =
     require (layoutOut.Length >= 4)
     let n = phgInputLength input
     if size < SHARD_RESULT_HDR_WORDS + FREEZE_DIGEST_WORDS || size > words.Length || n <= 1 ||
        n > size - SHARD_RESULT_HDR_WORDS - FREEZE_DIGEST_WORDS ||
-       words.[0] <> SHARD_RESULT_V2_MAGIC || words.[1] <> SHARD_RESULT_V2_VER ||
+       words.[0] <> SHARD_RESULT_V2_MAGIC || words.[1] <> SHARD_RESULT_VERSION ||
        words.[2] <> idx || words.[3] <> workers ||
        idx <= 0 || idx >= workers || words.[6] <> 0 || words.[11] <> 0 then false
     else
@@ -679,14 +989,19 @@ let shardRowsValid (words: int array) (size: int) (idx: int) (workers: int) (inp
                 decreases (n - i)
                 ok <- words.[SHARD_RESULT_HDR_WORDS + i] = input.ProofWords.[i]
                 i <- i + 1
-            let mutable pos = SHARD_RESULT_HDR_WORDS + n
+            let dictionary = SHARD_RESULT_HDR_WORDS + n
+            let paths = words.[29]
+            ok <- ok && shardResolvePaths ast sym words dictionary paths payloadEnd
+            let mutable pos = if ok then dictionary + paths * SHARD_PATH_STRIDE else payloadEnd
+            let mutable edgeStart = -1
             let mutable section = 12
             let mutable previous = -1
             while section <= 18 && ok do
                 invariant (12 <= section && section <= 19)
                 decreases (19 - section)
+                if section = 16 then edgeStart <- pos
                 let rows = words.[section]
-                let width = if section = 13 then 9 elif section = 14 then 8 elif section = 15 then 3 elif section = 18 then 1 else 4
+                let width = if section = 12 then 6 elif section = 13 then 11 elif section = 14 then 8 elif section = 15 then 3 elif section = 18 then 1 else 4
                 if rows < 0 || rows > (payloadEnd - pos) / width then ok <- false
                 i <- 0
                 while i < rows && ok do
@@ -695,17 +1010,24 @@ let shardRowsValid (words: int array) (size: int) (idx: int) (workers: int) (inp
                         let key = words.[pos]
                         if section = 12 then
                             let packed = words.[pos + 1]
-                            ok <- key > previous && key < obCount && (packed = -1 || (packed >= 0 && (packed &&& (~~~99)) = 0))
+                            ok <- key > previous && key < obCount && (packed = -1 || (packed >= 0 && (packed &&& (~~~99)) = 0)) &&
+                                  shardLinkValid words.[pos + 2] words.[pos + 4] words.[pos + 5] fns
                             previous <- key
                         elif section = 13 then
                             ok <- key > 0 && key <= nodes && words.[pos + 1] > 0 && words.[pos + 1] <= int ObligationKind.LiteralConstant &&
-                                  words.[pos + 2] >= 0 && words.[pos + 2] <= int ObligationStatus.Violated
+                                  words.[pos + 2] >= 0 && words.[pos + 2] <= int ObligationStatus.Violated &&
+                                  shardLinkValid words.[pos + 6] words.[pos + 9] words.[pos + 10] fns
                         elif section = 14 then
                             ok <- words.[pos + 4] >= 0 && words.[pos + 4] <= int ContractKind.TypeInvariant &&
                                   words.[pos + 5] >= 0 && words.[pos + 5] <= int ContractDischarge.Vacuous
                         elif section = 15 then
                             let cnt = words.[pos + 1]
                             ok <- key >= 0 && key < fns && cnt >= 0 && cnt <= COND_PREM_MAX_ROWS && cnt <= (payloadEnd - pos - width) / COND_PREM_STRIDE
+                            let mutable pi = 0
+                            while ok && pi < cnt do
+                                decreases (cnt - pi)
+                                ok <- shardResolvePremise ast ex sym words dictionary paths key (pos + width + pi * COND_PREM_STRIDE)
+                                pi <- pi + 1
                             if ok then pos <- pos + cnt * COND_PREM_STRIDE
                         elif section = 18 then ok <- key >= 0 && key < fns
                         pos <- pos + width
@@ -714,10 +1036,10 @@ let shardRowsValid (words: int array) (size: int) (idx: int) (workers: int) (inp
             let obBindCnt = words.[19]
             let ctBindCnt = words.[20]
             let certWireWords = words.[21]
-            let obBindOff = pos
+            let obBindOff = if ok then shardConditionsEnd sym ex edgeStart fns words pos payloadEnd words.[16] ast dictionary paths else -1
             let ctBindOff = obBindOff + obBindCnt * SHARD_BIND_STRIDE
             let certWireOff = ctBindOff + ctBindCnt * SHARD_BIND_STRIDE
-            if not ok || obBindCnt < 0 || ctBindCnt < 0 || certWireWords < WIRE_CERT_HDR_WORDS + FREEZE_DIGEST_WORDS ||
+            if not ok || obBindOff < 0 || obBindCnt < 0 || ctBindCnt < 0 || certWireWords < WIRE_CERT_HDR_WORDS + FREEZE_DIGEST_WORDS ||
                obBindCnt > (payloadEnd - obBindOff) / SHARD_BIND_STRIDE ||
                ctBindCnt > (payloadEnd - ctBindOff) / SHARD_BIND_STRIDE ||
                certWireOff + certWireWords <> payloadEnd then false
@@ -762,14 +1084,14 @@ let shardFindBind (words: int array) (bindOff: int) (bindCnt: int) (targetKey: i
 ///      via trusted `certVerifyBoundOne` with independently recomputed canonical `GoalHash` BEFORE admitting ANY row!
 ///   4. Imports verified worker certificates into parent's `ccPool.LiveCerts` after admission.
 let mergeShardResultFile
-    (path: string) (idx: int) (workers: int) (input: PhgProofInput) (obCount: int) (ast: AstSoA) (sym: SymStore) (st: int array)
+    (path: string) (idx: int) (workers: int) (input: PhgProofInput) (obCount: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array)
     (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (fnHasCheck: int array) : bool =
     require (st.Length >= 64 && phgHdr.Length >= 32 && ccPool.Raw.Length >= CC_POOL_LEN)
     let wCntOut : int array = Array.zeroCreate 1
     let words = readFileI64Words path wCntOut
     let wCnt = wCntOut.[0]
     let layout : int array = Array.zeroCreate 4
-    if not (shardRowsValid words wCnt idx workers input obCount st.[stSlotIdx StateSlot.AstCnt] st.[stSlotIdx StateSlot.FnCnt] layout) then false
+    if words.Length < SHARD_RESULT_HDR_WORDS || not (shardRowsValid words wCnt idx workers input obCount st.[stSlotIdx StateSlot.AstCnt] st.[stSlotIdx StateSlot.FnCnt] ast ex sym layout) then false
     else
         let obBindOff = layout.[0]
         let ctBindOff = layout.[1]
@@ -785,26 +1107,27 @@ let mergeShardResultFile
         if wAfterCert <> payloadEnd then false
         else
             let shardCb = shardCbBox.[0]
+            certSetSyntax shardCb ast ex
             let shardSp = shardSpBox.[0]
             let shardSpCnt = shardSpCntOut.[0]
             let obUpdCnt = words.[12]
             let obNewCnt = words.[13]
             let ctLim = words.[14]
-            let obUpdBase = SHARD_RESULT_HDR_WORDS + phgInputLength input
-            let obNewBase = obUpdBase + obUpdCnt * 4
-            let ctBase = obNewBase + obNewCnt * 9
+            let obUpdBase = SHARD_RESULT_HDR_WORDS + phgInputLength input + words.[29] * SHARD_PATH_STRIDE
+            let obNewBase = obUpdBase + obUpdCnt * 6
+            let ctBase = obNewBase + obNewCnt * 11
             // 3. Mandatory parent-side `certVerifyBoundOne` replay for EVERY worker-claimed Static/Solver obligation & Proved/Kernel/Product contract!
             let mutable certsAllOk = true
             let mutable oiV = 0
             while oiV < obUpdCnt && certsAllOk do
-                let uo = obUpdBase + oiV * 4
+                let uo = obUpdBase + oiV * 6
                 let obIdx = words.[uo]
                 let stV = words.[uo + 1]
                 if stV >= 0 then
                     let obSt = toObligationStatus (stV &&& 15)
                     if obSt = ObligationStatus.Static || obSt = ObligationStatus.Solver then
                         let bo = shardFindBind words obBindOff obBindCnt obIdx
-                        if bo < 0 || obIdx < 0 || obIdx >= phgObs.Site.Length || obIdx >= phgObs.Kind.Length then
+                        if bo < 0 || bo > words.Length - SHARD_BIND_STRIDE || obIdx < 0 || obIdx >= phgObs.Site.Length || obIdx >= phgObs.Kind.Length then
                             certsAllOk <- false
                         else
                             let cIdx = words.[bo + 1]
@@ -813,7 +1136,8 @@ let mergeShardResultFile
                             let pLen = words.[bo + 5]
                             let site = phgObs.Site.[obIdx].Idx
                             let kind = int phgObs.Kind.[obIdx]
-                            let expectGoalH = certComputeGoalHash CGOAL_OBLIGATION obIdx site kind 0
+                            certReadSource shardCb cIdx shardSp pOff
+                            let expectGoalH = pkLiveObligationGoal ast ex phgHdr.[phgHdrSlot PhgHdrSlot.RevId] shardCb cIdx obIdx site (toObligationKind kind) phgObs.Aux.[obIdx].Idx shardSp pOff pLen
                             if pOff < 0 || pLen < 0 || pOff + pLen > shardSpCnt ||
                                words.[bo + 3] <> expectGoalH ||
                                certVerifyBoundOne shardCb shardCb.Scratch cIdx obIdx site premH expectGoalH shardSp pOff pLen <> CERT_VERDICT_ACCEPTED then
@@ -821,12 +1145,12 @@ let mergeShardResultFile
                 oiV <- oiV + 1
             let mutable niV = 0
             while niV < obNewCnt && certsAllOk do
-                let no = obNewBase + niV * 9
+                let no = obNewBase + niV * 11
                 let obSt = toObligationStatus words.[no + 2]
                 if obSt = ObligationStatus.Static || obSt = ObligationStatus.Solver then
                     let workerObIdx = obCount + niV
                     let bo = shardFindBind words obBindOff obBindCnt workerObIdx
-                    if bo < 0 then
+                    if bo < 0 || bo > words.Length - SHARD_BIND_STRIDE then
                         certsAllOk <- false
                     else
                         let cIdx = words.[bo + 1]
@@ -835,20 +1159,35 @@ let mergeShardResultFile
                         let pLen = words.[bo + 5]
                         let site = words.[no + 0]
                         let kind = words.[no + 1]
-                        let expectGoalH = certComputeGoalHash CGOAL_OBLIGATION workerObIdx site kind 0
+                        certReadSource shardCb cIdx shardSp pOff
+                        let expectGoalH = pkLiveObligationGoal ast ex phgHdr.[phgHdrSlot PhgHdrSlot.RevId] shardCb cIdx workerObIdx site (toObligationKind kind) words.[no + 5] shardSp pOff pLen
                         if pOff < 0 || pLen < 0 || pOff + pLen > shardSpCnt ||
                            words.[bo + 3] <> expectGoalH ||
                            certVerifyBoundOne shardCb shardCb.Scratch cIdx workerObIdx site premH expectGoalH shardSp pOff pLen <> CERT_VERDICT_ACCEPTED then
                             certsAllOk <- false
                 niV <- niV + 1
+            // Worker row numbers are local until publication. Replay their
+            // claims against the parent's syntax, binders and operand graph.
+            /// @spec-rule: rule.saturation.revision@0239, rule.saturation.dependencies@0239
+            let claims = phgContractColumns ctLim
+            let projected = { phgCts with Rows = claims }
+            let checks = Array.create 1 { Header = phgHdr; Obligations = phgObs; Contracts = projected }
+            certSetSyntax shardCb { ast with Checks = checks } ex
+            certsAllOk <- certsAllOk && ctLim <= claims.Owner.Length
             let mutable ciV = 0
             while ciV < ctLim && certsAllOk do
                 let co = ctBase + ciV * 8
                 let cKind = words.[co + 4]
                 let cDisch = words.[co + 5]
                 if cDisch = int ContractDischarge.Proved || cDisch = int ContractDischarge.Kernel || cDisch = int ContractDischarge.Product then
+                    claims.Owner.[ciV] <- nodeIndex words.[co]
+                    claims.Clause.[ciV] <- nodeIndex words.[co + 1]
+                    claims.Pred.[ciV] <- nodeIndex words.[co + 2]
+                    claims.Else.[ciV] <- nodeIndex words.[co + 3]
+                    claims.Packed.[ciV] <- phgCtPacked cKind cDisch words.[co + 6]
+                    claims.Aux.[ciV] <- nodeIndex words.[co + 7]
                     let bo = shardFindBind words ctBindOff ctBindCnt ciV
-                    if bo < 0 then
+                    if bo < 0 || bo > words.Length - SHARD_BIND_STRIDE then
                         certsAllOk <- false
                     else
                         let cIdx = words.[bo + 1]
@@ -857,12 +1196,14 @@ let mergeShardResultFile
                         let pLen = words.[bo + 5]
                         let clId = words.[co + 1]
                         let prId = words.[co + 2]
+                        certReadSource shardCb cIdx shardSp pOff
                         let expectGoalH = certComputeGoalHash CGOAL_CONTRACT ciV clId cKind prId
                         if pOff < 0 || pLen < 0 || pOff + pLen > shardSpCnt ||
                            words.[bo + 3] <> expectGoalH ||
                            certVerifyBoundOne shardCb shardCb.Scratch cIdx ciV clId premH expectGoalH shardSp pOff pLen <> CERT_VERDICT_ACCEPTED then
                             certsAllOk <- false
                 ciV <- ciV + 1
+            certSetSyntax shardCb ast ex
             if not certsAllOk then false
             else
                 // @spec-rule: rule.saturation.dependencies@0239, rule.saturation.projection@0239
@@ -871,7 +1212,7 @@ let mergeShardResultFile
                 let mutable admitted = true
                 let mutable pos = ctBase
                 let mutable ci = 0
-                while admitted && ci < ctLim && pos + 8 <= payloadEnd do
+                while admitted && ci < ctLim && pos >= 0 && pos <= words.Length - 8 && pos <= payloadEnd - 8 do
                     let ownerId = words.[pos + 0]
                     let clId = words.[pos + 1]
                     let prId = words.[pos + 2]
@@ -914,6 +1255,7 @@ let mergeShardResultFile
                     let pCbBox : CertBufSoA array = Array.create 1 pLedger.Buf
                     let certBase = certBufImportSliceRebased pCbBox shardCb 0 shardCertCnt
                     pLedger.Buf <- pCbBox.[0]
+                    certSetSyntax pLedger.Buf ast ex
                     let claimedCap = if shardCertCnt > 0 then shardCertCnt else 1
                     let claimedCert : int array = Array.zeroCreate claimedCap
                     let mutable rebindOk = certBase >= 0
@@ -924,7 +1266,7 @@ let mergeShardResultFile
                         spi <- spi + 1
                     pos <- obUpdBase
                     let mutable oi = 0
-                    while oi < obUpdCnt && pos + 4 <= payloadEnd do
+                    while oi < obUpdCnt && pos >= 0 && pos <= words.Length - 6 && pos <= payloadEnd - 6 do
                         let obIdx = words.[pos]
                         let stV = words.[pos + 1]
                         let lkV = words.[pos + 2]
@@ -934,7 +1276,7 @@ let mergeShardResultFile
                             phgJoinIndexRange phgObs obIdx ((stV >>> 5) &&& 3) words.[pos + 3]
                             if certBase >= 0 && (obSt = ObligationStatus.Static || obSt = ObligationStatus.Solver) then
                                 let bo = shardFindBind words obBindOff obBindCnt obIdx
-                                if bo >= 0 then
+                                if bo >= 0 && bo <= words.Length - SHARD_BIND_STRIDE then
                                     let rawC = words.[bo + 1]
                                     let mutable cUse = certBase + rawC
                                     if rawC >= 0 && rawC < claimedCert.Length then
@@ -948,19 +1290,23 @@ let mergeShardResultFile
                                     liveCertRecordObs pLedger obIdx cUse words.[bo + 2] words.[bo + 3] (pSpBase + words.[bo + 4]) words.[bo + 5]
                         if obIdx >= 0 && obIdx < ccPool.Conditions.[0].Links.Length && lkV <> 0 then
                             ccPool.Conditions.[0].Links.[obIdx] <- lkV
-                        pos <- pos + 4
+                            ccPool.Conditions.[0].LinkPrem1.[obIdx] <- words.[pos + 4]
+                            ccPool.Conditions.[0].LinkPrem2.[obIdx] <- words.[pos + 5]
+                        pos <- pos + 6
                         oi <- oi + 1
                     let mutable ni = 0
-                    while ni < obNewCnt && pos + 9 <= payloadEnd do
+                    while ni < obNewCnt && pos >= 0 && pos <= words.Length - 11 && pos <= payloadEnd - 11 do
                         let newObIdx = phgAddObligation phgHdr phgObs words.[pos + 0] words.[pos + 1] words.[pos + 2] words.[pos + 3] words.[pos + 4] words.[pos + 5]
                         phgJoinIndexRange phgObs newObIdx words.[pos + 7] words.[pos + 8]
                         let lkN = words.[pos + 6]
                         if newObIdx >= 0 && newObIdx < ccPool.Conditions.[0].Links.Length && lkN <> 0 then
                             ccPool.Conditions.[0].Links.[newObIdx] <- lkN
+                            ccPool.Conditions.[0].LinkPrem1.[newObIdx] <- words.[pos + 9]
+                            ccPool.Conditions.[0].LinkPrem2.[newObIdx] <- words.[pos + 10]
                         let obStN = toObligationStatus words.[pos + 2]
                         if certBase >= 0 && newObIdx >= 0 && (obStN = ObligationStatus.Static || obStN = ObligationStatus.Solver) then
                             let bo = shardFindBind words obBindOff obBindCnt (obCount + ni)
-                            if bo >= 0 then
+                            if bo >= 0 && bo <= words.Length - SHARD_BIND_STRIDE then
                                 let rawC = words.[bo + 1]
                                 let mutable cNew = certBase + rawC
                                 if rawC >= 0 && rawC < claimedCert.Length then
@@ -971,14 +1317,13 @@ let mergeShardResultFile
                                         if cloned >= 0 then cNew <- cloned else rebindOk <- false
                                     else
                                         claimedCert.[rawC] <- 1
-                                let goalNew = certComputeGoalHash CGOAL_OBLIGATION newObIdx words.[pos + 0] words.[pos + 1] 0
+                                let goalNew = pkLiveObligationGoal ast ex phgHdr.[phgHdrSlot PhgHdrSlot.RevId] pLedger.Buf cNew newObIdx words.[pos] (toObligationKind words.[pos + 1]) words.[pos + 5] pLedger.SitePremPool (pSpBase + words.[bo + 4]) words.[bo + 5]
                                 if newObIdx <> obCount + ni && cNew >= 0 && cNew < pLedger.Buf.CertFamily.Length then
-                                    certRebindSequentGoal pLedger.Buf cNew words.[bo + 3] goalNew
-                                    let _ = certBindRow pLedger.Buf cNew newObIdx words.[pos + 0] 0 CGOAL_OBLIGATION words.[bo + 2] goalNew pLedger.Buf.CertPremiseOff.[cNew].Idx pLedger.Buf.CertPremiseLen.[cNew].Idx
-                                    if certVerifyBoundOne pLedger.Buf pLedger.Buf.Scratch cNew newObIdx words.[pos + 0] words.[bo + 2] goalNew pLedger.SitePremPool (pSpBase + words.[bo + 4]) words.[bo + 5] <> CERT_VERDICT_ACCEPTED then
+                                    if not (certRelocateRow pLedger.Buf cNew (obCount + ni) newObIdx words.[pos + 0] CGOAL_OBLIGATION goalNew) ||
+                                       certVerifyBoundOne pLedger.Buf pLedger.Buf.Scratch cNew newObIdx words.[pos + 0] words.[bo + 2] goalNew pLedger.SitePremPool (pSpBase + words.[bo + 4]) words.[bo + 5] <> CERT_VERDICT_ACCEPTED then
                                         rebindOk <- false
                                 liveCertRecordObs pLedger newObIdx cNew words.[bo + 2] goalNew (pSpBase + words.[bo + 4]) words.[bo + 5]
-                        pos <- pos + 9
+                        pos <- pos + 11
                         ni <- ni + 1
                     let mutable projection = 0
                     while projection < ctLim do
@@ -987,7 +1332,7 @@ let mergeShardResultFile
                         let cDisP = phgContractDischarge phgCts row
                         if certBase >= 0 && (cDisP = int ContractDischarge.Proved || cDisP = int ContractDischarge.Kernel || cDisP = int ContractDischarge.Product) then
                             let bo = shardFindBind words ctBindOff ctBindCnt projection
-                            if bo >= 0 then
+                            if bo >= 0 && bo <= words.Length - SHARD_BIND_STRIDE then
                                 let rawC = words.[bo + 1]
                                 let mutable cNew = certBase + rawC
                                 if rawC >= 0 && rawC < claimedCert.Length then
@@ -1003,9 +1348,8 @@ let mergeShardResultFile
                                 let prIdP = phgCts.Rows.Pred.[row].Idx
                                 let goalNew = certComputeGoalHash CGOAL_CONTRACT row clSite cKindP prIdP
                                 if row <> projection && cNew >= 0 && cNew < pLedger.Buf.CertFamily.Length then
-                                    certRebindSequentGoal pLedger.Buf cNew words.[bo + 3] goalNew
-                                    let _ = certBindRow pLedger.Buf cNew row clSite (phgContractOwner phgCts row) CGOAL_CONTRACT words.[bo + 2] goalNew pLedger.Buf.CertPremiseOff.[cNew].Idx pLedger.Buf.CertPremiseLen.[cNew].Idx
-                                    if certVerifyBoundOne pLedger.Buf pLedger.Buf.Scratch cNew row clSite words.[bo + 2] goalNew pLedger.SitePremPool (pSpBase + words.[bo + 4]) words.[bo + 5] <> CERT_VERDICT_ACCEPTED then
+                                    if not (certRelocateRow pLedger.Buf cNew projection row clSite CGOAL_CONTRACT goalNew) ||
+                                       certVerifyBoundOne pLedger.Buf pLedger.Buf.Scratch cNew row clSite words.[bo + 2] goalNew pLedger.SitePremPool (pSpBase + words.[bo + 4]) words.[bo + 5] <> CERT_VERDICT_ACCEPTED then
                                         rebindOk <- false
                                 liveCertRecordCt pLedger row cNew words.[bo + 2] goalNew (pSpBase + words.[bo + 4]) words.[bo + 5]
                         if phgContractKind phgCts row = int ContractKind.Check then
@@ -1015,7 +1359,7 @@ let mergeShardResultFile
                     let cMeta = ccPool.Conditions.[0].Meta
                     let mutable fi = 0
                     let mutable validRows = true
-                    while fi < condFnCnt && pos + 3 <= payloadEnd && validRows do
+                    while fi < condFnCnt && pos >= 0 && pos <= words.Length - 3 && pos <= payloadEnd - 3 && validRows do
                         let fIdx = words.[pos + 0]
                         let count = words.[pos + 1]
                         if fIdx >= 0 && fIdx < cMeta.PremCnt.Length && count >= 0 && count <= COND_PREM_MAX_ROWS && count <= (payloadEnd - pos - 3) / COND_PREM_STRIDE then
@@ -1038,13 +1382,14 @@ let mergeShardResultFile
                             validRows <- false
                             pos <- payloadEnd
                         fi <- fi + 1
+                    let edgeBase = ccPool.Raw.[ccPoolSlot CcPoolRegion.CondEdgeCnt]
                     let mutable ei = 0
-                    while ei < ceLim && pos + 4 <= payloadEnd do
+                    while ei < ceLim && pos >= 0 && pos <= words.Length - 4 && pos <= payloadEnd - 4 do
                         ccCondRecordEdge ccPool words.[pos + 0] words.[pos + 1] words.[pos + 2] words.[pos + 3]
                         pos <- pos + 4
                         ei <- ei + 1
                     let mutable di = 0
-                    while di < diagLim && pos + 4 <= payloadEnd do
+                    while di < diagLim && pos >= 0 && pos <= words.Length - 4 && pos <= payloadEnd - 4 do
                         let curD = st.[(stSlotIdx StateSlot.DiagCnt)]
                         if curD >= 0 then
                             symEnsureDiagCap sym (curD + 1)
@@ -1062,7 +1407,9 @@ let mergeShardResultFile
                         if hFi >= 0 && hFi < fnHasCheck.Length then fnHasCheck.[hFi] <- 1
                         pos <- pos + 1
                         hi <- hi + 1
-                    rebindOk && validRows && oi = obUpdCnt && ni = obNewCnt && ci = ctLim && fi = condFnCnt && ei = ceLim && di = diagLim && hi = hcCnt && pos = obBindOff
+                    rebindOk && validRows && oi = obUpdCnt && ni = obNewCnt && ci = ctLim && fi = condFnCnt && ei = ceLim && di = diagLim && hi = hcCnt &&
+                    ccPool.Raw.[ccPoolSlot CcPoolRegion.CondEdgeCnt] = edgeBase + ceLim &&
+                    shardImportConditions ccPool.Conditions.[0] words pos obBindOff edgeBase
 
 type FrontendPipelineResult : struct =
     { Tok: TokenSoA
@@ -1819,6 +2166,20 @@ let verifyFreezeBarrier (stage: string) (ast: AstSoA) (ex: int array) (sym: SymS
         st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
         false
 
+/// @spec-rule: rule.saturation.unbounded@0239, rule.saturation.evidence@0239
+let configuredForallLimit () : int =
+    let value = hostReadEnvVar "CLEF_FORALL_UNROLL_LIMIT"
+    let mutable limit = 0
+    let mutable i = 0
+    let mutable valid = true
+    while i < value.Length && valid do
+        decreases (value.Length - i)
+        let digit = int value.[i] - 48
+        if digit < 0 || digit > 9 || limit > (9223372036854775807 - digit) / 10 then valid <- false
+        else limit <- limit * 10 + digit
+        i <- i + 1
+    if valid then limit else 0
+
 /// @spec-rule: rule.phase.diagnosed-at-compile-time@0008, rule.module.strict-file-order@0160
 let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (ccPool: CcPoolStore) (opts: FrontendPipelineOptions) : FrontendPipelineResult =
     require (st.Length >= 64 && ccPool.Raw.Length >= CC_POOL_LEN)
@@ -1837,11 +2198,13 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let symCap = 0
     let rBase = if opts.CapMode = 2 then 524288 else 131072
     let strCap = if srcLen > rBase then srcLen else rBase
-    let tok = tokenSoaCreate tokCap
-    let ast = astSoaCreate astCap
+    let cachedLex = opts.UseFileLexCache && fileCnt > 1 && not opts.NoCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length
+    let initialTokens = if cachedLex then tokCap else max tBase (srcLen / 5)
+    let mutable tok = tokenSoaCreate initialTokens
     let ex : int array = Array.zeroCreate (max 0 exCap)
     let stk : int array = Array.zeroCreate (max 0 stkCap)
     let sym = symStoreCreate symCap
+    sym.Journal.State.[PHG_FORALL_UNROLL_LIMIT] <- configuredForallLimit ()
     if opts.TraceSaturation then sym.Journal.State.[0] <- 1
     let strBuf : int array = Array.zeroCreate strCap
     let tPreLex = if opts.ShowTimings then nowMs () else 0
@@ -1906,10 +2269,22 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         decreases (dErrLim - dei)
         recordTypeDiag dirErrs.Off.[dei] dirErrs.Len.[dei] dirErrs.Code.[dei] sym st
         dei <- dei + 1
-    if opts.UseFileLexCache && fileCnt > 1 && not opts.NoCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then
+    if cachedLex then
         lexWithFileCache src fileSpans fileCnt opts.CacheDir opts.CompilerHash opts.NoCache tok st
     else
+        // Retry dense inputs with the full byte-based reservation. Restore
+        // lexer diagnostics and counters before repeating the identical scan.
+        let initial : int array = Array.zeroCreate st.Length
+        Array.blit st 0 initial 0 st.Length
         lexAll src tok st
+        if initialTokens < tokCap && st.[stSlotIdx StateSlot.TokCnt] >= tok.Kind.Length then
+            Array.blit initial 0 st 0 st.Length
+            tok <- tokenSoaCreate tokCap
+            lexAll src tok st
+    // Dense expressions can allocate one row per token even without
+    // whitespace. Retain the workspace for synthesized verification nodes.
+    let tokens = st.[stSlotIdx StateSlot.TokCnt]
+    let ast = astSoaCreate (max astCap (tokens + aBase))
     let tLex = if opts.ShowTimings then nowMs () else 0
     let eLex = st.[(stSlotIdx StateSlot.ErrCnt)]
     if hostIsClefCorePath opts.InPath then
@@ -2078,12 +2453,16 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                     let _ = warmDepFnProofCaches opts.InPath opts.CacheDirOverride opts.CompilerHash opts.UseSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
                     ()
             tCacheLoad <- if opts.ShowTimings then nowMs () else 0
+            // The dossier consumes the interface digest and verification counters.
+            // Both are calculated independently of retaining per-function cache entries.
+            if opts.NoCache && fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] = 0 then
+                fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- -1
             if opts.VerifyShardPath.Length > 0 && opts.ShardCnt > 1 && opts.ShardIdx > 0 then
                 let fnCntSh = st.[(stSlotIdx StateSlot.FnCnt)]
                 let fnHasCheckSh : int array = Array.zeroCreate (if fnCntSh > 0 then fnCntSh else 1)
                 let obCntBeforeSh = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
                 let shardInput = shardProofInput opts src ast st phgObs obCntBeforeSh
-                let okV = mergeShardResultFile opts.VerifyShardPath opts.ShardIdx opts.ShardCnt shardInput obCntBeforeSh ast sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
+                let okV = mergeShardResultFile opts.VerifyShardPath opts.ShardIdx opts.ShardCnt shardInput obCntBeforeSh ast ex sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
                 if not okV then
                     sym.Journal.State.[7] <- 1
                     Console.ewriteln "clef compile: shard verification rejected (fail-closed)"
@@ -2101,7 +2480,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                     osbi <- osbi + 1
                 checkContractsIncrementalSharded src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr opts.ShardIdx opts.ShardCnt fnHasCheckSh
                 if opts.ShardIdx > 0 then
-                    let okW = writeShardResultFile opts.ShardOutPath opts.ShardIdx opts.ShardCnt shardInput fnCntSh obPreCap obStatusBeforeSh sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
+                    let okW = writeShardResultFile opts.ShardOutPath opts.ShardIdx opts.ShardCnt shardInput fnCntSh obPreCap obStatusBeforeSh ast sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
                     if not okW then
                         sym.Journal.State.[7] <- 1
                         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
@@ -2112,7 +2491,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                         let hProc = if hIdx < opts.ShardHandles.Length then opts.ShardHandles.[hIdx] else -1
                         let sPath = if hIdx < opts.ShardPaths.Length then opts.ShardPaths.[hIdx] else ""
                         let rcW = if hProc >= 0 then waitExecAsync hProc else -1
-                        let okM = rcW = 0 && sPath.Length > 0 && mergeShardResultFile sPath si opts.ShardCnt shardInput obCntBeforeSh ast sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
+                        let okM = rcW = 0 && sPath.Length > 0 && mergeShardResultFile sPath si opts.ShardCnt shardInput obCntBeforeSh ast ex sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
                         deleteFilePath sPath
                         if not okM then
                             sym.Journal.State.[7] <- 1
@@ -2121,14 +2500,29 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                         si <- si + 1
                     ccFinalizeShardedContracts src tok ast ex sym st phgHdr phgObs ccPool fEnv fMeta fnHasCheckSh
             else
-                if opts.NoCache && not opts.EmitDossier && fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] = 0 then
-                    fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- -1
                 checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
         if opts.TraceSaturation && not opts.EmergencySkipProofs && opts.ContractMode <> 1 then
             sym.Journal.State.[3] <- phgHdr.[phgHdrSlot PhgHdrSlot.Fp]
         if sym.Journal.State.[5] <> 0 then
             Console.ewriteln "clef compile: PHG contract storage exhausted"
             st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+        if opts.ShowTimings then
+            let memo = relEnv.Summaries.Memo
+            let buf : int array = Array.zeroCreate 256
+            let pos : int array = Array.zeroCreate 1
+            bufEmitStr buf pos "sd-memo: probes="
+            bufEmitInt buf pos memo.Queries
+            bufEmitStr buf pos " epochHits="
+            bufEmitInt buf pos memo.Hits
+            bufEmitStr buf pos " pureHits="
+            bufEmitInt buf pos memo.PureHits
+            bufEmitStr buf pos " inputWords="
+            bufEmitInt buf pos (phgInputLength phgCts.Operands.InputFacts.[0])
+            bufEmitStr buf pos " operands="
+            bufEmitInt buf pos phgCts.Operands.FirstOperand.Length
+            bufEmitStr buf pos " typedWords="
+            bufEmitInt buf pos (phgInputLength phgCts.Operands.TypedFacts.[0])
+            Console.ewriteln (bufToString buf pos.[0])
         // Stage 4 post-freeze / pre-codegen memory release: retire per-compile FactEnv/RelEnv and solver VM tables
         // immediately once contracts settle (preserving `ccPool.LiveCerts` and `ccPool.WholeFits` for verification & backends).
         relEnvStoreRelease modRelEnv
@@ -2141,12 +2535,12 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         // Stage 3: Authoritative Eager Bound-Certificate Verification Gate!
         // Always enforces `pkShadowVerifyProject` (`certVerifyBoundOne`) by default in Eager mode;
         // refuses compilation fail-closed on any uncertified or tampered discharge even without `--shadow-kernel`.
-        if (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && not opts.EmergencySkipProofs && opts.ContractMode <> 1 && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
+        if (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && not opts.EmergencySkipProofs && opts.ContractMode <> 1 && (st.[stSlotIdx StateSlot.ErrCnt] = 0 || opts.ShadowKernel) then
             let tCv0 = nowMs ()
-            let shStats : int array = Array.zeroCreate 16
+            let shStats : int array = Array.zeroCreate 24
             let shOk =
                 if phgHdr.Length >= 32 && form.Counts.Length = FC_COUNTS_LEN then
-                    pkShadowVerifyProject phgHdr phgObs phgCts form hasForm ccPool.LiveCerts shStats
+                    pkShadowVerifyWithSummaries ast ex phgHdr phgObs phgCts form hasForm ccPool.LiveCerts shStats relEnv.Summaries
                 else false
             let tCv1 = nowMs ()
             tCertVerifyMs <- if tCv1 >= tCv0 then tCv1 - tCv0 else 0
@@ -2213,6 +2607,14 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                 bufEmitInt sb2 sp2 shStats.[11]
                 bufEmitStr sb2 sp2 " emittedDiffs="
                 bufEmitInt sb2 sp2 shStats.[12]
+                if shStats.[11] > 0 then
+                    bufEmitStr sb2 sp2 " rejected[obs,kind,site,contracts,kind,site,family,reason]="
+                    let mutable ri = 16
+                    while ri < shStats.Length do
+                        decreases (shStats.Length - ri)
+                        if ri > 16 then bufEmitStr sb2 sp2 ","
+                        bufEmitInt sb2 sp2 shStats.[ri]
+                        ri <- ri + 1
                 Console.ewriteln (sliceStr sb2 0 sp2.[0])
                 if shStats.[8] > 0 || shStats.[9] > 0 then
                     let obHist : int array = Array.zeroCreate 24
@@ -2311,17 +2713,29 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                         let tPm1 = nowMs ()
                         tPreMonoMs <- if tPm1 >= tPm0 then tPm1 - tPm0 else 0
                         if form.Counts.Length = FC_COUNTS_LEN && form.TargetInfo.Length = FT_TARGET_LEN && form.FrontChecksMask.Length = 1 && form.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 then
-                            let fkRes = fkRunWholeKernelWithSiteFilterPreMono form pm phgHdr phgObs phgCts ccPool.LiveCerts userMinSite skipGenericSite fkStats
+                            let fkRes = fkRunWholeKernelWithSiteFilterPreMonoForEntry opts.Entry form pm phgHdr phgObs phgCts ccPool.LiveCerts userMinSite skipGenericSite fkStats
                             let tFk1 = nowMs ()
                             tFormKernelMs <- if tFk1 >= tPm1 then tFk1 - tPm1 else 0
                             let fb : int array = Array.zeroCreate 1024
                             let fp : int array = Array.zeroCreate 1
                             bufEmitStr fb fp "form-kernel: "
-                            bufEmitStr fb fp (if fkRes.Answer = FK_ANS_YES then "YES" elif fkRes.Answer = FK_ANS_NO then "NO" else "BROKEN")
-                            bufEmitStr fb fp " verdict="
-                            bufEmitStr fb fp (fkVerdictName fkRes.Verdict)
-                            bufEmitStr fb fp " reason="
-                            bufEmitStr fb fp (fkReasonName fkRes.Reason)
+                            // @spec-rule: rule.saturation.projection@0239
+                            // A failed clause can have no pending Form obligation.
+                            // Retain structural failures and project the recorded cause of rejection.
+                            if (st.[stSlotIdx StateSlot.ErrCnt] > 0 || st.[stSlotIdx StateSlot.ContractErr] > 0) &&
+                               fkRes.FormDiffs = 0 && fkRes.FormPending = 0 &&
+                               (fkRes.Answer = FK_ANS_YES || (fkRes.Answer = FK_ANS_NO && fkRes.Reason = FK_REASON_DOMAINS)) then
+                                let (verdict, reason) = diagResolveKernelOutcome sym st phgHdr phgObs phgCts
+                                bufEmitStr fb fp "NO verdict="
+                                bufEmitStr fb fp (kernelVerdictName verdict)
+                                bufEmitStr fb fp " reason="
+                                bufEmitStr fb fp (kernelReasonName reason)
+                            else
+                                bufEmitStr fb fp (if fkRes.Answer = FK_ANS_YES then "YES" elif fkRes.Answer = FK_ANS_NO then "NO" else "BROKEN")
+                                bufEmitStr fb fp " verdict="
+                                bufEmitStr fb fp (fkVerdictName fkRes.Verdict)
+                                bufEmitStr fb fp " reason="
+                                bufEmitStr fb fp (fkReasonName fkRes.Reason)
                             bufEmitStr fb fp " pend="
                             bufEmitInt fb fp fkRes.FormPending
                             bufEmitStr fb fp " needs="

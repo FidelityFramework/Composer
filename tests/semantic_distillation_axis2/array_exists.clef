@@ -1,0 +1,18 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+let inlineCase (a: int array) : int =
+    require (Array.exists (fun x -> x > 0) a)
+    prove (a.Length > 0)
+    0
+
+// Extracted
+let extract (a: int array) : bool =
+    Array.exists (fun x -> x > 0) a
+
+let helperCase (a: int array) : int =
+    require (extract a)
+    prove (a.Length > 0)
+    0
+
+let main () : int = 0

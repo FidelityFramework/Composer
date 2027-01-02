@@ -1,0 +1,23 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+type Store = { Items: int array }
+type Table = { Store: Store }
+
+let inlineCase (t: Table) : int =
+    require (t.Store.Items.Length > 0)
+    let value = t.Store.Items.Length
+    prove (value > 0)
+    0
+
+// Extracted
+let extract (t: Table) : int =
+    t.Store.Items.Length
+
+let helperCase (t: Table) : int =
+    require (t.Store.Items.Length > 0)
+    let value = extract t
+    prove (value > 0)
+    0
+
+let main () : int = 0

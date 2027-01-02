@@ -1,0 +1,5 @@
+/// @spec-test: rule.basis-frame.metric-required@0174, rule.saturation.evidence@0239
+module First
+
+algebra Axis =
+    basis x (+)

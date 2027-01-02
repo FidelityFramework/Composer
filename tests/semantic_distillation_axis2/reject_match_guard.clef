@@ -1,0 +1,17 @@
+/// @spec-test: rule.match.required@0043
+module Fixture
+
+let inlineCase (a: int array) (b: bool) : int =
+    match a with
+    | [] -> 0
+    | _ :: _ when b -> 1
+
+// Extracted
+let extract (a: int array) (b: bool) : int =
+    match a with
+    | [] -> 0
+    | _ :: _ when b -> 1
+
+let helperCase (a: int array) (b: bool) : int = extract a b
+
+let main () : int = 0

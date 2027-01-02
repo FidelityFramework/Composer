@@ -1,0 +1,12 @@
+/// @spec-test: rule.ensure.obligation@0038, rule.scope.name-used-in-scope@0046
+module Fixture
+
+let literal limit = 7
+let echo (limit: int) : int =
+    ensure fun r -> r = limit
+    limit
+let bad (i: int) : int =
+    ensure fun r -> r = 7
+    echo i
+
+let main () : int = 0

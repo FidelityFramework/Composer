@@ -1,0 +1,21 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039, rule.require.premise@0038, rule.ensure.obligation@0038
+module Fixture
+
+let apply (f: int -> bool) (x: int) : bool = f x
+
+let noisy (n: int) : bool =
+    Console.writeln "effect"
+    n > 0
+
+let inlineCase (x: int) : int =
+    require (x > 0)
+    prove (apply (fun n -> noisy n) x)
+    0
+
+// Extracted
+let helperCase (x: int) : int =
+    require (x > 0)
+    prove (apply noisy x)
+    0
+
+let main () : int = 0

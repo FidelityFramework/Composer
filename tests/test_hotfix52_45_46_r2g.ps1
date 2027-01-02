@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 param(
     [string]$ClefExe = "$env:LOCALAPPDATA\Clef\bin\clef.exe",
-    [string]$WorkspaceRoot = "C:\wk\ClefWorkspace-hotfix52"
+    [string]$WorkspaceRoot = (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent)
 )
 
 Set-StrictMode -Version Latest

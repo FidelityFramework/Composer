@@ -1,0 +1,33 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038, rule.ensure.obligation@0038, rule.invariant.while.obligation-step@0041, rule.decreases.loop.smaller@0041, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+let inlineCase (x: int) : int =
+    require (x >= 0)
+    let value =
+        let mutable i = 0
+        while i < x do
+            invariant (0 <= i && i <= x)
+            decreases (x - i)
+            i <- i + 1
+        i
+    prove (value = x)
+    0
+
+// Extracted
+let count (x: int) : int =
+    require (x >= 0)
+    ensure fun r -> r = x
+    let mutable i = 0
+    while i < x do
+        invariant (0 <= i && i <= x)
+        decreases (x - i)
+        i <- i + 1
+    i
+
+let helperCase (x: int) : int =
+    require (x >= 0)
+    let value = count x
+    prove (value = x)
+    0
+
+let main () : int = 0

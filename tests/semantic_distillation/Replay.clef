@@ -1,0 +1,1265 @@
+module Replay
+
+open Clef.Arena.SyntaxKinds
+open Clef.Compiler.Service.Baker.FormBuilder
+open Clef.Compiler.Service.Baker.LiveActorLowering
+open Clef.Compiler.Service.Frontend.TypeChecker.GeometricFrameAlgebra
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgCsrGraph
+open PHG.PhgForm
+open PHG.PhgCertEmitted
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticValues
+open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
+open Clef.Compiler.Service.Verification.ProofKernel.SemanticDistillation
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
+open Clef.Compiler.Service.Verification.Contracts.EMatchAndAuto
+open Clef.Compiler.Service.Verification.Contracts.FormKernelDriver
+open Clef.Compiler.Service.Verification.Contracts.IncrementalCache
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.saturation.revision@0239
+let consumerLinks () : bool =
+    let args : int array = Array.zeroCreate 0
+    let graph = phgOperandGraph 4 args
+    let words : int array = Array.zeroCreate 72
+    words.[0] <- words.Length
+    words.[1] <- 2
+    words.[63] <- 2
+    words.[65] <- 1
+    graph.InputFacts.[0] <- { ProofWords = words; Batch = 0 }
+    graph.FirstConsumer.[2] <- 63
+    let connected = phgConsumerIndex graph
+    let valid = phgConsumerCurrent connected graph 2 1 && phgConsumerCurrent connected graph 2 63 &&
+                not (phgConsumerCurrent connected graph 1 1)
+    words.[65] <- 63
+    let cycle = phgConsumerIndex graph
+    let cut = not (phgConsumerCurrent cycle graph 2 1) && not (phgHasConsumer graph 2 1)
+    words.[65] <- 1
+    words.[63] <- 3
+    let wrong = phgConsumerIndex graph
+    valid && cut && not (phgConsumerCurrent wrong graph 2 1) && not (phgHasConsumer graph 2 1)
+
+/// @spec-test: rule.saturation.evidence@0239, rule.index.required@0062
+let sequence () : bool =
+    let ast = astSoaCreate 8
+    let obs = phgObsSoaCreate 8
+    let hdr : int array = Array.zeroCreate 32
+    let ledger = liveCertLedgerCreate 1 1
+    let env = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
+    let rel = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    let meta : int array = Array.zeroCreate FMETA_LEN
+    let src : int array = Array.zeroCreate 0
+    let tok = tokenSoaCreate 1
+    let sym = symStoreCreate 0
+    let ex : int array = Array.zeroCreate 0
+    ast.Kind.[2] <- NodeKind.Param
+    ast.Kind.[3] <- NodeKind.Param
+    ast.Ty.[3] <- nodeIndex (int PrimType.Int)
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 9
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- 27
+    ast.Kind.[1] <- NodeKind.Index
+    ast.F1.[1] <- nodeIndex 2
+    ast.F2.[1] <- nodeIndex 3
+    ast.Owner.[1] <- 4
+    ledger.Enabled.[0] <- 1
+    let row = phgAddObligation hdr obs 2 (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 1 0 3
+    let receiver = pkSkolemKey 2
+    let index = pkSkolemKey 3
+    let extent = pkProjection ast.Values receiver ".Length"
+    feAddRelLe rel meta index extent (-1)
+    feDropVar env rel meta receiver
+    let retired = not (feCheckRelLe rel meta index extent (-1))
+    feAddRelLe rel meta index extent (-1)
+    ccCommitBoundProof ledger hdr obs ast 1 src tok ex sym ex ex ex 0 env rel meta
+    let missing = obs.Status.[0] = ObligationStatus.Pending && ledger.ObsCertIdx.[0].Idx < 0
+    feAddLo env meta index 0
+    ast.Checks.[0] <- { Header = hdr; Obligations = obs; Contracts = ast.Checks.[0].Contracts }
+    phgJoinIndexRange obs row 1 3
+    feAddHi env meta index 3
+    feAddLo env meta extent 4
+    let other = formSoaCreate 8
+    let decl = formAppendDecl other FDECL_NAME_ALGEBRA 0 1 0 FSTATED_FALSE FSTATED_FALSE FSTATED_FALSE FLAID_AS_CHOSEN FALIGN_NONE FEQORD_NOT_AT_ALL FEQORD_NOT_AT_ALL (-1) (-1) (-1) FSTATED_FALSE 0 0 0 0 0 0 (formAlgebraSignature 1 1 1) 0
+    other.FrontChecksMask.[0] <- FORM_FRONT_CHECKS_STATED_BIT ||| FORM_FRONT_CHECKS_ALL_MASK
+    formFreeze other
+    pkBindBakerStaticAndFormCerts hdr obs other true ledger
+    let unrelated = if ledger.DeclCertIdx.Length > 0 then ledger.DeclCertIdx.[0].Idx else -1
+    let prior = decl = 0 && unrelated >= 0 && ledger.Buf.CertVerdict.[unrelated].Val = CERT_VERDICT_ACCEPTED
+    ledger.LastState.[LCL_LAST_CERT] <- unrelated
+    ccCommitBoundProof ledger hdr obs ast 1 src tok ex sym ex ex ex 0 env rel meta
+    let ci = ledger.ObsCertIdx.[0].Idx
+    let cb = ledger.Buf
+    if not retired then Console.writeln "FAIL retired projection"
+    if not missing then Console.writeln "FAIL missing lower bound"
+    if not prior then Console.writeln "FAIL algebra control"
+    if ci < 0 then Console.writeln "FAIL missing index certificate"
+    if obs.Status.[0] <> ObligationStatus.Static then Console.writeln "FAIL index status"
+    if ledger.LastState.[LCL_LAST_CERT] <> -1 then Console.writeln "FAIL stale handle"
+    if not retired || not missing || not prior || ci = unrelated || row <> 0 || ci < 0 || ci >= cb.CertFamily.Length || obs.Status.[0] <> ObligationStatus.Static ||
+       cb.CertFlags.[ci].Bits <> CSEQ_SYMBOLIC_SIZED || ledger.LastState.[LCL_LAST_CERT] <> -1 then false
+    else
+        let h = ledger.ObsPremHash.[0]
+        let g = certIndexGoal 0 2 5 27 2 3 3 CSEQ_INDEX
+        let off = ledger.ObsPremOff.[0].Idx
+        let start = cb.CertI64Off.[ci].Idx
+        let ex : int array = Array.zeroCreate 0
+        let cts = phgCtsSoaCreate 1
+        let form = formSoaCreate 1
+        let stats : int array = Array.zeroCreate 16
+        hdr.[phgHdrSlot PhgHdrSlot.ObStatic] <- 1
+        hdr.[phgHdrSlot PhgHdrSlot.ObPending] <- 0
+        let live = pkShadowVerifyProject ast ex hdr obs cts form false ledger stats
+        hdr.[phgHdrSlot PhgHdrSlot.RevId] <- 28
+        let oldRevision = not (pkShadowVerifyProject ast ex hdr obs cts form false ledger stats)
+        hdr.[phgHdrSlot PhgHdrSlot.RevId] <- 27
+        ast.F1.[1] <- nodeIndex 4
+        let stale = not (pkShadowVerifyProject ast ex hdr obs cts form false ledger stats) && stats.[11] = 1
+        ast.F1.[1] <- nodeIndex 2
+        let mutable ok = live && oldRevision && stale && certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_ACCEPTED
+        if not ok then Console.writeln "FAIL index baseline"
+        // A fabricated stronger lower bound with every dependent hash repaired.
+        let saved = ledger.SitePremPool.[off]
+        let leaf = cb.CertPremiseOff.[ci].Idx
+        let scope = certIndexFactScope g 5 27 ledger.SitePremPool.[off + 3] (certIndexStorage ast 2) (certIndexStorage ast 3) (certIndexStorage ast 3)
+        let forged = certIndexLower scope 4 1
+        cb.I64Pool.[start + 4] <- 1
+        cb.I64Pool.[leaf] <- forged
+        ledger.SitePremPool.[off] <- forged
+        let altered = pkHashPremSlice 2 ledger.SitePremPool off 2
+        cb.CertPremiseHash.[ci] <- altered
+        ledger.ObsPremHash.[0] <- altered
+        ok <- ok && certVerifyBoundOne cb cb.Scratch ci 0 2 altered g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED &&
+              not (pkShadowVerifyProject ast ex hdr obs cts form false ledger stats)
+        if not ok then Console.writeln "FAIL fabricated"
+        ledger.ObsPremHash.[0] <- h
+        cb.CertPremiseHash.[ci] <- h
+        ledger.SitePremPool.[off] <- saved
+        cb.I64Pool.[leaf] <- saved
+        cb.I64Pool.[start + 4] <- 0
+        // With no checked source environment, even a fully coherent
+        // producer payload for this otherwise unguarded index must fail.
+        let source = cb.SourceFacts.[ci]
+        cb.SourceFacts.[ci] <- Array.zeroCreate 0
+        ok <- ok && certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED &&
+              not (pkShadowVerifyProject ast ex hdr obs cts form false ledger stats)
+        if not ok then Console.writeln "FAIL detached"
+        cb.SourceFacts.[ci] <- source
+        let original = ast.Definition.[3]
+        ast.Definition.[3] <- nodeIndex (original.Idx ^^^ 1)
+        ok <- ok && not (pkShadowVerifyProject ast ex hdr obs cts form false ledger stats)
+        ast.Definition.[3] <- original
+        let mutable premise = 0
+        while premise < CSEQ_INDEX_FACTS && ok do
+            decreases (CSEQ_INDEX_FACTS - premise)
+            let value = ledger.SitePremPool.[off + premise]
+            ledger.SitePremPool.[off + premise] <- value ^^^ 1
+            ok <- certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED
+            ledger.SitePremPool.[off + premise] <- value
+            premise <- premise + 1
+        if not ok then Console.writeln "FAIL premises"
+        cb.CertFlags.[ci] <- flags16 CSEQ_READ_OVER_WRITE_SAME
+        ok <- ok && certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED
+        cb.CertFlags.[ci] <- flags16 CSEQ_SYMBOLIC_SIZED
+        ok <- ok && certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off 1 = CERT_VERDICT_REJECTED
+        cb.CertGoalHash.[ci] <- g ^^^ 1
+        ok <- ok && certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED
+        cb.CertGoalHash.[ci] <- g
+        if not ok then Console.writeln "FAIL flags"
+        let mutable j = 0
+        while j < CSEQ_BOUND_WORDS && ok do
+            decreases (CSEQ_BOUND_WORDS - j)
+            let saved = cb.I64Pool.[start + j]
+            let mutable bit = 0
+            while bit < 64 && ok do
+                decreases (64 - bit)
+                cb.I64Pool.[start + j] <- saved ^^^ (1 <<< bit)
+                ok <- certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED
+                bit <- bit + 1
+            cb.I64Pool.[start + j] <- saved
+            j <- j + 1
+        if not ok then Console.writeln "FAIL bits"
+        ok && certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_ACCEPTED
+
+/// @spec-test: rule.saturation.evidence@0239, rule.premise.only-what-holds@0033
+let emptyDomain () : bool =
+    let ast = astSoaCreate 8
+    let hdr : int array = Array.zeroCreate 32
+    let ledger = liveCertLedgerCreate 1 1
+    let obs = phgObsSoaCreate 1
+    let cts = phgCtsSoaCreate 1
+    let form = formSoaCreate 1
+    let stats : int array = Array.zeroCreate 16
+    let ex : int array = Array.zeroCreate 0
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 9
+    hdr.[phgHdrSlot PhgHdrSlot.CtCnt] <- 1
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- 27
+    ast.Kind.[1] <- NodeKind.Forall
+    ast.F2.[1] <- nodeIndex 2
+    ast.F3.[1] <- nodeIndex (-1)
+    ast.Kind.[2] <- NodeKind.ArrLit
+    ast.F2.[2] <- nodeIndex 0
+    cts.Revision <- 27
+    cts.Rows.Owner.[0] <- nodeIndex 5
+    cts.Rows.Clause.[0] <- nodeIndex 4
+    cts.Rows.Pred.[0] <- nodeIndex 2
+    cts.Rows.Packed.[0] <- phgCtPacked (int ContractKind.Prove) (int ContractDischarge.Proved) 0
+    ledger.Enabled.[0] <- 1
+    let bound = ccBindEmptyProof ledger ast hdr 0 4 5 (int ContractKind.Prove) 2 1 (pkSkolemKey 2) ast.F2.[2].Idx
+    let cb = ledger.Buf
+    let ci = ledger.CtCertIdx.[0].Idx
+    if not bound || ci < 0 || ci >= cb.CertFamily.Length then false
+    else
+        let h = ledger.CtPremHash.[0]
+        let g = certComputeGoalHash CGOAL_CONTRACT 0 4 (int ContractKind.Prove) 2
+        let pos = ledger.CtPremOff.[0].Idx
+        let live = pkShadowVerifyProject ast ex hdr obs cts form false ledger stats
+        cb.CertOwner.[ci] <- nodeIndex 4
+        let rejected = certVerifyBoundOne cb cb.Scratch ci 0 4 h g ledger.SitePremPool pos 1 = CERT_VERDICT_REJECTED &&
+                       not (pkShadowVerifyProject ast ex hdr obs cts form false ledger stats)
+        cb.CertOwner.[ci] <- nodeIndex 5
+        ast.F2.[2] <- nodeIndex 1
+        let nonempty = certVerifyBoundOne cb cb.Scratch ci 0 4 h g ledger.SitePremPool pos 1 = CERT_VERDICT_REJECTED &&
+                       not (pkShadowVerifyProject ast ex hdr obs cts form false ledger stats)
+        ast.F2.[2] <- nodeIndex 0
+        live && rejected && nonempty && pkShadowVerifyProject ast ex hdr obs cts form false ledger stats
+
+/// @spec-test: rule.basis-frame.metric-required@0174, rule.saturation.evidence@0239
+let algebraReplay (p: int) (q: int) (r: int) : bool =
+    let form = formSoaCreate 8
+    let ledger = liveCertLedgerCreate 1 1
+    let hdr : int array = Array.zeroCreate 32
+    let obs = phgObsSoaCreate 1
+    let syntax = astSoaCreate 10
+    let members : int array = Array.zeroCreate 8
+    syntax.Kind.[0] <- NodeKind.DeclAlgebra
+    syntax.F2.[0] <- nodeIndex 0
+    syntax.F3.[0] <- nodeIndex (p + q + r)
+    let mutable m = 0
+    while m < p + q + r && m < members.Length do
+        decreases (members.Length - m)
+        members.[m] <- m + 1
+        syntax.Kind.[m + 1] <- NodeKind.DeclBasis
+        syntax.F4.[m + 1] <- nodeIndex (if m < p then GF_METRIC_POS elif m < p + q then GF_METRIC_NEG else GF_METRIC_ZERO)
+        m <- m + 1
+    let packed = formDeclaredMetrics syntax members 0
+    let row = formAppendDecl form FDECL_NAME_ALGEBRA 0 1 0 FSTATED_FALSE FSTATED_FALSE FSTATED_FALSE FLAID_AS_CHOSEN FALIGN_NONE FEQORD_NOT_AT_ALL FEQORD_NOT_AT_ALL (-1) (-1) (-1) FSTATED_FALSE 0 0 0 0 0 0 packed 0
+    form.FrontChecksMask.[0] <- FORM_FRONT_CHECKS_STATED_BIT ||| FORM_FRONT_CHECKS_ALL_MASK
+    formFreeze form
+    ledger.Enabled.[0] <- 1
+    pkBindBakerStaticAndFormCerts hdr obs form true ledger
+    let cb = ledger.Buf
+    let ci = if ledger.DeclCertIdx.Length > 0 then ledger.DeclCertIdx.[0].Idx else -1
+    if row <> 0 || ci < 0 || ci >= cb.CertFamily.Length then false
+    else
+        let leaf = fkDeclSitePremise form row
+        let h = certSinglePremiseHash row leaf
+        let g = certFormDeclGoal form row
+        let off = if row >= 0 && row < ledger.DeclPremOff.Length then ledger.DeclPremOff.[row].Idx else -1
+        let a = cb.CertI32Off.[ci].Idx
+        let b = cb.CertI64Off.[ci].Idx
+        let prems = mutable [leaf]
+        let ast = astSoaCreate 1
+        let ex : int array = Array.zeroCreate 0
+        let cts = phgCtsSoaCreate 1
+        let stats : int array = Array.zeroCreate 16
+        let scratch = fkIntBufCreate 1
+        let valid = fkVerifyDeclCertificate form row cb ci scratch &&
+                    pkShadowVerifyProject ast ex hdr obs cts form true ledger stats &&
+                    row >= 0 && row < ledger.DeclPremHash.Length && off >= 0 && off < ledger.SitePremPool.Length &&
+                    h = ledger.DeclPremHash.[row] && leaf = ledger.SitePremPool.[off] &&
+                    cb.I32Pool.[a].Idx = p && cb.I32Pool.[a + 1].Idx = q && cb.I32Pool.[a + 2].Idx = r &&
+                    cb.I64Pool.[b] = certAlgebraSupport packed && cb.I64Pool.[b + 1] = certAlgebraSupport packed && cb.I64Pool.[b + 2] = certAlgebraSupport packed &&
+                    certVerifyBoundOne cb cb.Scratch ci row row h g prems 0 1 = CERT_VERDICT_ACCEPTED
+        let mutable ok = valid
+        let mutable j = 0
+        while j < 3 && ok do
+            decreases (3 - j)
+            let saved = cb.I32Pool.[a + j]
+            cb.I32Pool.[a + j] <- nodeIndex (saved.Idx ^^^ 1)
+            ok <- not (fkVerifyDeclCertificate form row cb ci scratch) &&
+                  not (pkShadowVerifyProject ast ex hdr obs cts form true ledger stats) &&
+                  certVerifyBoundOne cb cb.Scratch ci row row h g prems 0 1 = CERT_VERDICT_REJECTED
+            cb.I32Pool.[a + j] <- saved
+            let mask = cb.I64Pool.[b + j]
+            cb.I64Pool.[b + j] <- mask ^^^ 1
+            ok <- ok && not (fkVerifyDeclCertificate form row cb ci scratch) &&
+                  not (pkShadowVerifyProject ast ex hdr obs cts form true ledger stats) &&
+                  certVerifyBoundOne cb cb.Scratch ci row row h g prems 0 1 = CERT_VERDICT_REJECTED
+            cb.I64Pool.[b + j] <- mask
+            let changed = if j = 0 then formAlgebraSignature (p ^^^ 1) q r elif j = 1 then formAlgebraSignature p (q ^^^ 1) r else formAlgebraSignature p q (r ^^^ 1)
+            form.Decl.ParamCnt.[row] <- nodeIndex changed
+            ok <- ok && not (fkVerifyDeclCertificate form row cb ci scratch) &&
+                  not (pkShadowVerifyProject ast ex hdr obs cts form true ledger stats)
+            form.Decl.ParamCnt.[row] <- nodeIndex packed
+            j <- j + 1
+        ok && fkVerifyDeclCertificate form row cb ci scratch
+
+/// @spec-test: rule.saturation.equivalence@0239, rule.arithmetic.integer-exact@0044
+let canonical () : bool =
+    let ast = astSoaCreate 8
+    let rel = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    let t = rel.Summaries
+    let a = sdAtom ast 13
+    let b = sdAtom ast 11
+    let n = sdAtom ast 17
+    let ab = sdLinear t ast SD_VALUE a 1 b 1 0
+    let ba = sdLinear t ast SD_VALUE b 1 a 1 0
+    let diff = sdLinear t ast SD_VALUE n 1 b (-1) 0
+    let succ = sdLinear t ast SD_VALUE n 1 b 0 1
+    let goal = sdCompare t ast (int TokenKind.Le) ab n
+    let x = sdCompare t ast (int TokenKind.Lt) a b
+    let y = sdCompare t ast (int TokenKind.Ge) n b
+    let first = sdSpine t ast SD_AND x (sdSpine t ast SD_AND goal y)
+    let second = sdSpine t ast SD_AND (sdSpine t ast SD_AND y x) goal
+    let either = sdSpine t ast SD_OR goal (sdSpine t ast SD_OR x y)
+    let large = sdLinear t ast SD_VALUE a PK_I64_MAX b 0 0
+    AffineReplay.roundTrip ast ab ba goal &&
+    first <> 0 && first = second && goal <> 0 && ab = ba &&
+    large <> 0 && sdLinear t ast SD_VALUE large 1 a 1 0 = 0 &&
+    either <> 0 && either = sdSpine t ast SD_OR (sdSpine t ast SD_OR y goal) x &&
+    sdNegate t ast (sdCompare t ast (int TokenKind.Gt) a b) = sdCompare t ast (int TokenKind.Le) a b &&
+    x = sdCompare t ast (int TokenKind.Gt) b a &&
+    goal = sdCompare t ast (int TokenKind.Le) a diff &&
+    goal = sdCompare t ast (int TokenKind.Ge) diff a &&
+    goal = sdCompare t ast (int TokenKind.Lt) ab succ &&
+    goal = sdLinear t ast SD_LE ab 2 n (-2) (-1)
+
+/// @spec-test: rule.saturation.evidence@0239, rule.index.required@0062
+let surplusWords () : bool =
+    let cb = certBufCreate 1 1 CSEQ_BOUND_WORDS 1
+    let _ = certPushI64 cb 27
+    let _ = certPushI64 cb 4
+    let _ = certPushI64 cb 4
+    let _ = certPushI64 cb 4
+    let _ = certPushI64 cb 4
+    let _ = certPushI64 cb 0
+    let _ = certPushI64 cb 4
+    let _ = certPushI64 cb 0
+    let _ = certPushI64 cb 5
+    let _ = certPushI64 cb 1
+    let _ = certPushI64 cb 3
+    certCheckSeq cb CSEQ_SYMBOLIC_SIZED 0 0 0 CSEQ_BOUND_WORDS &&
+    certCheckSeq cb CSEQ_READ_OVER_WRITE_SAME 0 0 0 5 &&
+    not (certCheckSeq cb CSEQ_READ_OVER_WRITE_SAME 0 0 0 CSEQ_BOUND_WORDS)
+
+/// @spec-test: rule.saturation.evidence@0239, rule.saturation.identity@0239
+let exactPayload (cb: CertBufSoA) (ci: int) : bool =
+    if ci < 0 || ci >= cb.CertFamily.Length || certCheckOne cb ci <> CERT_VERDICT_ACCEPTED then false
+    else
+        let x = cb.CertI32Len.[ci].Idx
+        let y = cb.CertI64Len.[ci].Idx
+        cb.CertI32Len.[ci] <- nodeIndex (x + 1)
+        let i = certCheckOne cb ci = CERT_VERDICT_REJECTED
+        cb.CertI32Len.[ci] <- nodeIndex x
+        cb.CertI64Len.[ci] <- nodeIndex (y + 1)
+        let j = certCheckOne cb ci = CERT_VERDICT_REJECTED
+        cb.CertI64Len.[ci] <- nodeIndex y
+        cb.CertByteLen.[ci] <- nodeIndex 1
+        let b = certCheckOne cb ci = CERT_VERDICT_REJECTED
+        cb.CertByteLen.[ci] <- nodeIndex 0
+        i && j && b && certCheckOne cb ci = CERT_VERDICT_ACCEPTED
+
+let dimensions () : bool =
+    let ledger = liveCertLedgerCreate 8 8
+    ledger.Enabled.[0] <- 1
+    let p : int array = Array.zeroCreate 3
+    let g = certComputeGoalHash CGOAL_CONTRACT 1 2 (int ContractKind.Prove) 3
+    let f = pkEmitBoundFarkasGap ledger 1 2 4 CGOAL_CONTRACT g 1 7 2 p
+    let other = certComputeGoalHash CGOAL_CONTRACT 2 5 (int ContractKind.Prove) 6
+    let h = p.[0]
+    let dag = pkEmitBoundSequentChild ledger 1 2 4 CGOAL_CONTRACT g CDAG_HDR_PLAIN f h p
+    liveCertSetLast ledger f CFAM_LINEAR_FARKAS 2 h p.[1] p.[2]
+    ccBindLiveCertToCt ledger 2 5 4 (int ContractKind.Prove) 6
+    let unrelated = ledger.CtCertIdx.[2].Idx < 0
+    let wrong = pkEmitBoundSequentChild ledger 2 5 4 CGOAL_CONTRACT other CDAG_HDR_PLAIN f h p
+    let oct = pkEmitBoundOctagonDiff ledger 2 5 4 CGOAL_CONTRACT other 3 p
+    unrelated && wrong < 0 && exactPayload ledger.Buf f && exactPayload ledger.Buf dag && exactPayload ledger.Buf oct
+
+/// @spec-test: rule.saturation.identity@0239, rule.saturation.revision@0239
+let cacheBinding () : bool =
+    let src = liveCertLedgerCreate 2 2
+    let dst = liveCertLedgerCreate 2 2
+    src.Enabled.[0] <- 1
+    dst.Enabled.[0] <- 1
+    let p : int array = Array.zeroCreate 3
+    let goal = certComputeGoalHash CGOAL_CONTRACT 0 2 (int ContractKind.Prove) 3
+    let ci = pkEmitBoundFarkasGap src 0 2 0 CGOAL_CONTRACT goal 1 7 2 p
+    let cs = incCacheCertStoreCreate ()
+    cs.Buf <- src.Buf
+    let pos = incCacheCertStorePushSitePrems cs src.SitePremPool p.[1] p.[2]
+    let obs = phgObsSoaCreate 1
+    let cts = phgCtsSoaCreate 2
+    ci >= 0 && incCacheCertStoreAppendBind cs 1 0 ci 0 2 p.[0] goal pos p.[2] &&
+    not (ccIncImportAtDestination 2 3 cs dst obs 0 0 cts 0 1 0 0) &&
+    not (ccIncImportAtDestination 2 6 cs dst obs 0 0 cts 0 1 0 1) && dst.CtCertIdx.[0].Idx < 0 &&
+    ccIncImportAtDestination 2 3 cs dst obs 0 0 cts 0 1 0 1 && dst.CtCertIdx.[0].Idx >= 0
+
+/// @spec-test: rule.saturation.evidence@0239
+let quantified (ast: AstSoA) : unit =
+    let tok = tokenSoaCreate 4
+    tok.Binder.[1] <- 13
+    tok.Binder.[2] <- 13
+    ast.Checks.[0].Contracts.ProofTokens <- tok
+    ast.F1.[1] <- nodeIndex 1
+    ast.Kind.[1] <- NodeKind.Forall
+    ast.F2.[1] <- nodeIndex 2
+    ast.F3.[1] <- nodeIndex (-1)
+    ast.F4.[1] <- nodeIndex 5
+    ast.Kind.[2] <- NodeKind.ArrLit
+    ast.F1.[2] <- nodeIndex 0
+    ast.F2.[2] <- nodeIndex 2
+    ast.Kind.[3] <- NodeKind.Int
+    ast.Kind.[4] <- NodeKind.Int
+    ast.Kind.[7] <- NodeKind.Int
+    ast.F1.[3] <- nodeIndex (-2)
+    ast.F1.[4] <- nodeIndex (-3)
+    ast.F1.[7] <- nodeIndex (-1)
+    ast.Kind.[5] <- NodeKind.Binop
+    ast.F1.[5] <- nodeIndex (int TokenKind.Gt)
+    ast.F2.[5] <- nodeIndex 6
+    ast.F3.[5] <- nodeIndex 7
+    ast.Kind.[6] <- NodeKind.Var
+    ast.F1.[6] <- nodeIndex 2
+    ast.F4.[6] <- nodeIndex (int VarKind.Local)
+    ast.Ty.[3] <- nodeIndex (int PrimType.Int)
+    ast.Ty.[4] <- nodeIndex (int PrimType.Int)
+    ast.Ty.[5] <- nodeIndex (int PrimType.Bool)
+    ast.Ty.[6] <- nodeIndex (int PrimType.Int)
+    ast.Ty.[7] <- nodeIndex (int PrimType.Int)
+
+let fillCases (ast: AstSoA) (ledger: LiveCertLedger) : bool =
+    let cts = ast.Checks.[0].Contracts
+    ccCoverFact ledger 0 (certMix64 5 3) (phgNatural cts ast.F1.[3].Idx > 0) &&
+    ccCoverFact ledger 1 (certMix64 5 4) (phgNatural cts ast.F1.[4].Idx > 0)
+
+let missingCase () : bool =
+    let ast = astSoaCreate 8
+    let ex : int array = Array.zeroCreate 2
+    ex.[0] <- 3
+    ex.[1] <- 4
+    let hdr : int array = Array.zeroCreate 32
+    let ledger = liveCertLedgerCreate 2 2
+    ledger.Enabled.[0] <- 1
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- 27
+    quantified ast
+    let _ = fillCases ast ledger
+    let bound = ccVerifyCover ledger hdr ast ex 0 4 5 (int ContractKind.Prove) 1 COVER_FORALL 2
+    let cb = ledger.Buf
+    let ci = ledger.CtCertIdx.[0].Idx
+    if not bound || ci < 0 || ci >= cb.CertFamily.Length then false
+    else
+        let g = cb.CertGoalHash.[ci]
+        let pos = ledger.CtPremOff.[0].Idx
+        let h = pkHashPremSlice 4 ledger.SitePremPool pos 1
+        cb.I32Pool.[cb.CertI32Off.[ci].Idx + 2] <- nodeIndex 1
+        cb.CertI64Len.[ci] <- nodeIndex 3
+        cb.CertPremiseLen.[ci] <- nodeIndex 1
+        cb.CertPremiseHash.[ci] <- h
+        not (certCoverMatches cb ci ast ex 1 5 27 g) &&
+        certVerifyBoundOne cb cb.Scratch ci 0 4 h g ledger.SitePremPool pos 1 = CERT_VERDICT_REJECTED
+
+/// @spec-test: rule.arithmetic.integer-exact@0044
+let products () : bool =
+    let low = -PK_I64_MAX - 1
+    pkMulWithin (-9223372036854775807) 1 PK_I64_MAX && pkMulWithin low 1 PK_I64_MAX &&
+    pkMulWithin 1 low PK_I64_MAX && pkMulWithin (-4611686018427387904) 2 PK_I64_MAX &&
+    pkMulWithin 2 (-4611686018427387904) PK_I64_MAX &&
+    not (pkMulWithin low (-1) PK_I64_MAX) && not (pkMulWithin low 2 PK_I64_MAX) &&
+    not (pkMulWithin PK_I64_MAX 2 PK_I64_MAX) && not (pkMulWithin (-4) 2 7)
+
+/// @spec-test: rule.saturation.identity@0239, rule.premise.only-what-holds@0033
+let coveredItems () : bool =
+    let ast = astSoaCreate 8
+    let ex = mutable [3; 4]
+    let hdr : int array = Array.zeroCreate 32
+    let ledger = liveCertLedgerCreate 1 1
+    ledger.Enabled.[0] <- 1
+    quantified ast
+    if not (fillCases ast ledger && ccVerifyCover ledger hdr ast ex 0 4 5 (int ContractKind.Prove) 1 COVER_FORALL 2) then false
+    else
+        let cb = ledger.Buf
+        let ci = ledger.CtCertIdx.[0].Idx
+        let g = cb.CertGoalHash.[ci]
+        ast.F1.[4] <- nodeIndex (-1)
+        let item = not (certCoverMatches cb ci ast ex 1 5 0 g)
+        ast.F1.[4] <- nodeIndex (-3)
+        ast.F1.[5] <- nodeIndex (int TokenKind.Lt)
+        let body = not (certCoverMatches cb ci ast ex 1 5 0 g)
+        ast.F1.[5] <- nodeIndex (int TokenKind.Gt)
+        ast.Checks.[0].Contracts.ProofTokens.Binder.[2] <- 14
+        item && body && not (certCoverMatches cb ci ast ex 1 5 0 g)
+
+/// @spec-test: rule.saturation.identity@0239
+let speculative () : bool =
+    let ledger = liveCertLedgerCreate 3 3
+    ledger.Enabled.[0] <- 1
+    let p : int array = Array.zeroCreate 3
+    let ci = pkEmitBoundOctagonDiff ledger 0 0 0 CGOAL_CONTRACT (certMix64 4320 6) (-1) p
+    ccBindLiveCertToCt ledger 1 2 4 (int ContractKind.Prove) 3
+    let noCt = ci >= 0 && ledger.CtCertIdx.[1].Idx < 0 && ledger.Buf.CertSite.[ci].Idx = 0
+    let oi = pkEmitBoundFarkasGap ledger 0 0 0 CGOAL_OBLIGATION (certMix64 4319 7) 1 7 2 p
+    ccBindLiveCertToObs ledger 1 2 (int ObligationKind.ArrBounds)
+    noCt && oi >= 0 && ledger.ObsCertIdx.[1].Idx < 0 && ledger.Buf.CertSite.[oi].Idx = 0
+
+/// @spec-test: rule.saturation.identity@0239, rule.arithmetic.real-rounded@0047
+let floatFactors () : bool =
+    let ledger = liveCertLedgerCreate 2 2
+    ledger.Enabled.[0] <- 1
+    let p : int array = Array.zeroCreate 3
+    let g = certComputeGoalHash CGOAL_OBLIGATION 1 2 (int ObligationKind.RealRange) 0
+    let ci = pkEmitBoundFloatEnvelope ledger 1 2 0 CGOAL_OBLIGATION g CFLOAT_MUL_MICRO 500000 500000 250000 250000 1 124998 125002 p
+    if ci < 0 then false
+    else
+        let cb = ledger.Buf
+        let b = cb.CertI64Off.[ci].Idx
+        cb.I64Pool.[b] <- 250000
+        cb.I64Pool.[b + 1] <- 250000
+        cb.I64Pool.[b + 2] <- 500000
+        cb.I64Pool.[b + 3] <- 500000
+        certCheckOne cb ci = CERT_VERDICT_ACCEPTED &&
+        certVerifyBoundOne cb cb.Scratch ci 1 2 p.[0] g ledger.SitePremPool p.[1] p.[2] = CERT_VERDICT_REJECTED
+
+/// @spec-test: rule.saturation.identity@0239, rule.premise.only-what-holds@0033
+let allocatedDomain () : bool =
+    let ast = astSoaCreate 8
+    let hdr : int array = Array.zeroCreate 32
+    let ledger = liveCertLedgerCreate 2 2
+    ledger.Enabled.[0] <- 1
+    quantified ast
+    let ex = mutable [7; 3]
+    certSetSyntax ledger.Buf ast ex
+    ast.Kind.[2] <- NodeKind.Call
+    ast.F2.[2] <- nodeIndex 0
+    ast.F3.[2] <- nodeIndex 2
+    ast.F4.[2] <- nodeIndex (int CallKind.ArrCreate)
+    if not (ccBindEmptyProof ledger ast hdr 0 4 5 (int ContractKind.Prove) 2 1 (pkSkolemKey 2) 0) then false
+    else
+        ast.F1.[7] <- nodeIndex (-2)
+        let cb = ledger.Buf
+        let ci = ledger.CtCertIdx.[0].Idx
+        certVerifyBoundOne cb cb.Scratch ci 0 4 ledger.CtPremHash.[0] cb.CertGoalHash.[ci] ledger.SitePremPool ledger.CtPremOff.[0].Idx 1 = CERT_VERDICT_REJECTED &&
+        not (ccBindEmptyProof ledger ast hdr 1 4 5 (int ContractKind.Prove) 2 1 (pkSkolemKey 2) 0)
+
+/// @spec-test: rule.saturation.identity@0239, rule.index.required@0062
+let sliceMode () : bool =
+    let ast = astSoaCreate 8
+    let hdr : int array = Array.zeroCreate 32
+    let ledger = liveCertLedgerCreate 1 1
+    ledger.Enabled.[0] <- 1
+    let obs = phgObsSoaCreate 1
+    let ex : int array = Array.zeroCreate 0
+    let env = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
+    let rel = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    let meta : int array = Array.zeroCreate FMETA_LEN
+    let tok = tokenSoaCreate 1
+    let sym = symStoreCreate 0
+    ast.Kind.[1] <- NodeKind.Slice
+    ast.F1.[1] <- nodeIndex 2
+    ast.F2.[1] <- nodeIndex 3
+    ast.F3.[1] <- nodeIndex 4
+    ast.Owner.[1] <- 4
+    ast.Kind.[2] <- NodeKind.Param
+    ast.Kind.[3] <- NodeKind.Int
+    ast.Kind.[4] <- NodeKind.Int
+    ast.Ty.[3] <- nodeIndex (int PrimType.Int)
+    ast.Ty.[4] <- nodeIndex (int PrimType.Int)
+    ast.F1.[3] <- nodeIndex (-3)
+    ast.F1.[4] <- nodeIndex (-2)
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 9
+    let _ = phgAddObligation hdr obs 2 (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 1 0 3
+    ccCommitBoundProof ledger hdr obs ast 1 ex tok ex sym ex ex ex 0 env rel meta
+    let ci = ledger.ObsCertIdx.[0].Idx
+    if ci < 0 then false
+    else
+        let cb = ledger.Buf
+        let off = ledger.ObsPremOff.[0].Idx
+        let g = certIndexGoal 0 2 5 0 2 3 4 CSEQ_EMPTY_SLICE
+        let live = pkLiveObligationGoal ast ex 0 cb ci 0 2 ObligationKind.ArrBounds 3 ledger.SitePremPool off CSEQ_INDEX_FACTS = g
+        ast.F1.[3] <- nodeIndex (-1)
+        live && pkLiveObligationGoal ast ex 0 cb ci 0 2 ObligationKind.ArrBounds 3 ledger.SitePremPool off CSEQ_INDEX_FACTS <> g
+
+/// @spec-test: rule.saturation.identity@0239, rule.slice.required@0067, rule.premise.only-what-holds@0033
+let symbolicSlice () : bool =
+    let ast = astSoaCreate 16
+    let hdr : int array = Array.zeroCreate 32
+    let ledger = liveCertLedgerCreate 1 1
+    ledger.Enabled.[0] <- 1
+    let obs = phgObsSoaCreate 1
+    let ex : int array = Array.zeroCreate 0
+    let env = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
+    let rel = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    let meta : int array = Array.zeroCreate FMETA_LEN
+    let tok = tokenSoaCreate 2
+    let sym = symStoreCreate 0
+    ast.Checks.[0].Contracts.ProofTokens <- tok
+    // if lo >= 3 && hi <= 1 then a.[lo..hi]
+    let mutable i = 0
+    while i < 2 do
+        decreases (2 - i)
+        tok.Start.[i] <- sourceOffset i
+        tok.Binder.[i] <- i + 1
+        ast.Kind.[i] <- NodeKind.Param
+        ast.F1.[i] <- nodeIndex i
+        ast.Ty.[i] <- nodeIndex (int PrimType.Int)
+        let mutable n = 2 + i
+        while n <= 10 do
+            decreases (11 - n)
+            ast.Kind.[n] <- NodeKind.Var
+            ast.Ty.[n] <- nodeIndex (int PrimType.Int)
+            ast.F1.[n] <- nodeIndex i
+            ast.F4.[n] <- nodeIndex (int VarKind.Local)
+            ast.Definition.[n] <- nodeIndex (i + 1)
+            n <- n + 7
+        ast.Kind.[4 + i] <- NodeKind.Int
+        ast.Ty.[4 + i] <- nodeIndex (int PrimType.Int)
+        ast.F1.[4 + i] <- nodeIndex (-4 + 2 * i)
+        ast.Kind.[6 + i] <- NodeKind.Binop
+        ast.Ty.[6 + i] <- nodeIndex (int PrimType.Bool)
+        ast.F1.[6 + i] <- nodeIndex (if i = 0 then int TokenKind.Ge else int TokenKind.Le)
+        ast.F2.[6 + i] <- nodeIndex (2 + i)
+        ast.F3.[6 + i] <- nodeIndex (4 + i)
+        i <- i + 1
+    ast.Kind.[8] <- NodeKind.Binop
+    ast.Ty.[8] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[8] <- nodeIndex (int TokenKind.And)
+    ast.F2.[8] <- nodeIndex 6
+    ast.F3.[8] <- nodeIndex 7
+    ast.Kind.[11] <- NodeKind.Param
+    ast.Kind.[12] <- NodeKind.Slice
+    ast.F1.[12] <- nodeIndex 11
+    ast.F2.[12] <- nodeIndex 9
+    ast.F3.[12] <- nodeIndex 10
+    ast.Kind.[13] <- NodeKind.If
+    ast.F1.[13] <- nodeIndex 8
+    ast.F2.[13] <- nodeIndex 12
+    ast.F3.[13] <- nodeIndex 14
+    ast.Control.[12] <- 13
+    i <- 0
+    while i < 14 do
+        decreases (14 - i)
+        ast.Owner.[i] <- 4
+        i <- i + 1
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 17
+    let _ = phgAddObligation hdr obs 13 (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 1 0 9
+    feAddLo env meta (ccKeyHash 9 ex tok ast ex ex 0 0) 3
+    feAddHi env meta (ccKeyHash 10 ex tok ast ex ex 0 0) 1
+    ccCommitBoundProof ledger hdr obs ast 12 ex tok ex sym ex ex ex 0 env rel meta
+    let ci = ledger.ObsCertIdx.[0].Idx
+    if ci < 0 then false
+    else
+        let cb = ledger.Buf
+        let off = ledger.ObsPremOff.[0].Idx
+        let h = ledger.ObsPremHash.[0]
+        let g = certIndexGoal 0 13 5 0 11 9 10 CSEQ_EMPTY_SLICE
+        let live = pkLiveObligationGoal ast ex 0 cb ci 0 13 ObligationKind.ArrBounds 9 ledger.SitePremPool off CSEQ_INDEX_FACTS = g &&
+                   certVerifyBoundOne cb cb.Scratch ci 0 13 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_ACCEPTED
+        ast.F1.[7] <- nodeIndex (int TokenKind.Ge)
+        let stale = pkLiveObligationGoal ast ex 0 cb ci 0 13 ObligationKind.ArrBounds 9 ledger.SitePremPool off CSEQ_INDEX_FACTS <> g &&
+                    certVerifyBoundOne cb cb.Scratch ci 0 13 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED
+        ast.F1.[7] <- nodeIndex (int TokenKind.Le)
+        let f = cb.SourceFacts.[ci]
+        if not live || not stale || f.Length <> 15 || off < 16 then false
+        else
+            // Forge the child polarity in both copies. All interval words and hashes still agree.
+            f.[14] <- 0 - f.[14]
+            ledger.SitePremPool.[off - 2] <- f.[14]
+            pkLiveObligationGoal ast ex 0 cb ci 0 13 ObligationKind.ArrBounds 9 ledger.SitePremPool off CSEQ_INDEX_FACTS <> g &&
+            certVerifyBoundOne cb cb.Scratch ci 0 13 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED
+
+/// @spec-test: rule.saturation.identity@0239, rule.ensure.obligation@0038
+let returnCase (mutation: int) : bool =
+    let ledger = liveCertLedgerCreate 2 2
+    ledger.Enabled.[0] <- 1
+    let p : int array = Array.zeroCreate 3
+    let g = certComputeGoalHash CGOAL_CONTRACT 0 2 (int ContractKind.Ensure) 3
+    let sides = mutable [4; 5]
+    let detached = pkEmitReturnEquality ledger 0 2 6 g 27 sides 1 p < 0
+    let ast = astSoaCreate 8
+    let src : int array = Array.zeroCreate 0
+    let env = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
+    let rel = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    let meta : int array = Array.zeroCreate FMETA_LEN
+    let tok = tokenSoaCreate 4
+    tok.Binder.[1] <- 13
+    tok.Binder.[2] <- 13
+    ast.Kind.[1] <- NodeKind.Ensure
+    ast.F2.[1] <- nodeIndex 2
+    ast.F3.[1] <- nodeIndex 1
+    ast.Kind.[2] <- NodeKind.Binop
+    ast.F1.[2] <- nodeIndex (int TokenKind.Eq)
+    ast.F2.[2] <- nodeIndex (if mutation = 21 then 4 else 5)
+    ast.F3.[2] <- nodeIndex (if mutation = 21 then 5 else 4)
+    ast.Kind.[3] <- NodeKind.Bool
+    ast.Kind.[4] <- NodeKind.Bool
+    ast.F1.[3] <- nodeIndex 1
+    ast.F1.[4] <- nodeIndex 1
+    ast.Kind.[5] <- NodeKind.Var
+    ast.F1.[5] <- nodeIndex 2
+    ast.F4.[5] <- nodeIndex (int VarKind.Local)
+    ast.Ty.[2] <- nodeIndex (int PrimType.Bool)
+    ast.Ty.[3] <- nodeIndex (int PrimType.Bool)
+    ast.Ty.[4] <- nodeIndex (int PrimType.Bool)
+    ast.Ty.[5] <- nodeIndex (int PrimType.Bool)
+    let cts = phgCtsSoaCreate 1
+    ast.Checks.[0].Contracts.ProofTokens <- tok
+    cts.ProofTokens <- tok
+    cts.ProofSym <- Array.create 1 (symStoreCreate 0)
+    cts.Revision <- 27
+    cts.Rows.Owner.[0] <- nodeIndex 6
+    cts.Rows.Clause.[0] <- nodeIndex 2
+    cts.Rows.Pred.[0] <- nodeIndex 3
+    cts.Rows.Aux.[0] <- nodeIndex 4
+    cts.Rows.Packed.[0] <- phgCtPacked (int ContractKind.Ensure) (int ContractDischarge.Proved) 0
+    let facts : int array = Array.zeroCreate 11
+    let hdr : int array = Array.zeroCreate 32
+    let stats : int array = Array.zeroCreate 16
+    let form = formSoaCreate 1
+    let obs = phgObsSoaCreate 1
+    hdr.[phgHdrSlot PhgHdrSlot.CtCnt] <- 1
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 9
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- 27
+    if not detached || not (pkReturnInputs ast src cts 0 env rel meta facts) || not (liveCertEnsureBuf ledger 1 19 3 2) then false
+    else
+        certSetSyntax ledger.Buf ast src
+        liveCertFreezeInputs ledger facts
+        let ci = pkEmitReturnEquality ledger 0 2 6 g 27 sides facts.[9] p
+        if ci < 0 then false
+        else
+            liveCertRecordCt ledger 0 ci p.[0] g p.[1] p.[2]
+            let valid = pkShadowVerifyProject ast src hdr obs cts form false ledger stats
+            if not valid then false
+            elif mutation = 21 then valid
+            elif mutation = 40 then
+                // The same nested use is independent only while its binder differs.
+                // Short-circuit simplification must not hide a circular definition.
+                ast.F3.[2] <- nodeIndex 6
+                ast.Kind.[6] <- NodeKind.Binop
+                ast.Ty.[6] <- nodeIndex (int PrimType.Bool)
+                ast.F1.[6] <- nodeIndex (int TokenKind.Or)
+                ast.F2.[6] <- nodeIndex 4
+                ast.F3.[6] <- nodeIndex 7
+                ast.Kind.[7] <- NodeKind.Var
+                ast.Ty.[7] <- nodeIndex (int PrimType.Bool)
+                ast.F1.[7] <- nodeIndex 3
+                ast.F4.[7] <- nodeIndex (int VarKind.Local)
+                tok.Binder.[3] <- 17
+                let independent = (sdDescribeReturn ast src tok 2 1).Use = 5
+                tok.Binder.[3] <- 13
+                let circular = (sdDescribeReturn ast src tok 2 1).Use < 0 && not (pkReturnInputs ast src cts 0 env rel meta facts)
+                ast.F3.[2] <- nodeIndex 4
+                cts.Rows.Packed.[0] <- phgCtPacked (int ContractKind.Ensure) (int ContractDischarge.Unsettled) 0
+                independent && circular && not (pkReturnInputs ast src cts 0 env rel meta facts)
+            elif mutation = 38 || mutation = 39 then
+                let worker = astSoaCreate 8
+                ast.Values.[0] <- worker.Values.[0]
+                let other = sdBoolean ast false
+                let local = phgValueRow ast.Values.[0] other + 1
+                if mutation = 39 then ast.F1.[4] <- nodeIndex 0
+                let fresh = sdBoolean ast true
+                let replayed = pkShadowVerifyProject ast src hdr obs cts form false ledger stats
+                if mutation = 38 then phgValueRow ast.Values.[0] fresh + 1 <> facts.[9] && replayed
+                else local = facts.[9] && not replayed
+            elif mutation > 0 then
+                if mutation = 22 then ast.F1.[4] <- nodeIndex 0
+                elif mutation = 23 then ast.F1.[3] <- nodeIndex 0
+                elif mutation = 24 then tok.Binder.[2] <- 17
+                elif mutation = 25 then cts.Rows.Owner.[0] <- nodeIndex 7
+                elif mutation = 26 then hdr.[phgHdrSlot PhgHdrSlot.RevId] <- 28
+                elif mutation = 37 then ledger.Buf.I32Pool.[ledger.Buf.CertI32Off.[ci].Idx + 7] <- nodeIndex (-facts.[9] - 1)
+                not (pkShadowVerifyProject ast src hdr obs cts form false ledger stats)
+            else
+                ast.F1.[4] <- nodeIndex 0
+                let rhs = not (pkShadowVerifyProject ast src hdr obs cts form false ledger stats)
+                ast.F1.[4] <- nodeIndex 1
+                ast.F1.[3] <- nodeIndex 0
+                let runtime = not (pkShadowVerifyProject ast src hdr obs cts form false ledger stats)
+                ast.F1.[3] <- nodeIndex 1
+                tok.Binder.[2] <- 17
+                valid && rhs && runtime && not (pkShadowVerifyProject ast src hdr obs cts form false ledger stats)
+
+let returnEndpoints () : bool = returnCase 0
+
+/// @spec-test: rule.saturation.unbounded@0239
+let actorReachability () : bool =
+    let text = "Actor.runSystem receive"
+    let src : int array = Array.zeroCreate text.Length
+    let mutable i = 0
+    while i < text.Length do
+        decreases (text.Length - i)
+        src.[i] <- int text.[i]
+        i <- i + 1
+    let tok = tokenSoaCreate 3
+    tok.Start.[0] <- sourceOffset 0
+    tok.Len.[0] <- sourceOffset 5
+    tok.Start.[1] <- sourceOffset 6
+    tok.Len.[1] <- sourceOffset 9
+    tok.Start.[2] <- sourceOffset 16
+    tok.Len.[2] <- sourceOffset 7
+    let count = 16388
+    let ast = astSoaCreate count
+    let ex : int array = Array.zeroCreate 0
+    ast.Kind.[0] <- NodeKind.Var
+    ast.F1.[0] <- nodeIndex 0
+    ast.Kind.[1] <- NodeKind.Field
+    ast.F1.[1] <- nodeIndex 0
+    ast.F2.[1] <- nodeIndex 1
+    ast.Kind.[2] <- NodeKind.Call
+    ast.F1.[2] <- nodeIndex 1
+    ast.F3.[2] <- nodeIndex 0
+    i <- 3
+    while i < count do
+        decreases (count - i)
+        ast.Kind.[i] <- NodeKind.TyAnnot
+        ast.F1.[i] <- nodeIndex (i - 1)
+        i <- i + 1
+    let sym = symStoreCreate 0
+    let flags : int array = Array.zeroCreate 1
+    let tail : int array = Array.zeroCreate 1
+    let names = laIndexNames src sym 0 0
+    let root = count - 1
+    laScanReachable root (laTraversal count) (laTraversal 0) flags src tok ast ex names ex ex tail 0 0 sym
+    let reached = flags.[0] = 1 && not (laHasPost root src tok ast ex)
+    ast.F2.[1] <- nodeIndex 2
+    flags.[0] <- 0
+    laScanReachable root (laTraversal count) (laTraversal 0) flags src tok ast ex names ex ex tail 0 0 sym
+    let found = reached && flags.[0] = 0 && laHasPost root src tok ast ex && laHasReceive root src tok ast ex
+    let posts : int array = Array.zeroCreate 2
+    let deep = laDirectPosts root posts src tok ast ex = 1 && posts.[0] = 2
+    ast.Kind.[root - 1] <- NodeKind.Call
+    ast.F1.[root - 1] <- nodeIndex 1
+    ast.Kind.[root] <- NodeKind.Binop
+    ast.F2.[root] <- nodeIndex (root - 2)
+    ast.F3.[root] <- nodeIndex (root - 1)
+    let ordered = laDirectPosts root posts src tok ast ex = 2 && posts.[0] = 2 && posts.[1] = root - 1
+    ast.Kind.[root] <- NodeKind.If
+    ast.F1.[root] <- nodeIndex (root - 1)
+    found && deep && ordered && laDirectPosts root posts src tok ast ex = 1 && posts.[0] = root - 1
+
+/// @spec-test: rule.saturation.identity@0239, rule.index.required@0062, rule.slice.required@0067
+let changedBound (mutation: int) : bool =
+    let ast = astSoaCreate 8
+    let hdr : int array = Array.zeroCreate 32
+    let ledger = liveCertLedgerCreate 1 1
+    let obs = phgObsSoaCreate 1
+    let ex : int array = Array.zeroCreate 0
+    let env = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
+    let rel = relEnvStoreCreate REL_LIA_ALLOC_LEN
+    let meta : int array = Array.zeroCreate FMETA_LEN
+    let tok = tokenSoaCreate 1
+    let sym = symStoreCreate 0
+    let slice = mutation = 35 || mutation = 42
+    ledger.Enabled.[0] <- 1
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 9
+    ast.Kind.[1] <- if slice then NodeKind.Slice else NodeKind.Index
+    ast.F1.[1] <- nodeIndex 2
+    ast.F2.[1] <- nodeIndex 3
+    ast.F3.[1] <- nodeIndex 4
+    ast.Owner.[1] <- 4
+    ast.Kind.[2] <- NodeKind.Param
+    ast.Kind.[5] <- NodeKind.Param
+    ast.Kind.[3] <- NodeKind.Int
+    ast.Kind.[4] <- NodeKind.Int
+    ast.F1.[3] <- nodeIndex (if mutation = 42 then -1 else -3)
+    ast.F1.[4] <- nodeIndex (-2)
+    ast.Ty.[3] <- nodeIndex (int PrimType.Int)
+    ast.Ty.[4] <- nodeIndex (int PrimType.Int)
+    feAddLo env meta (pkProjection ast.Values (pkSkolemKey 2) ".Length") 3
+    let _ = phgAddObligation hdr obs 2 (int ObligationKind.ArrBounds) (int ObligationStatus.Pending) 1 0 3
+    ccCommitBoundProof ledger hdr obs ast 1 ex tok ex sym ex ex ex 0 env rel meta
+    let cb = ledger.Buf
+    let ci = ledger.ObsCertIdx.[0].Idx
+    if ci < 0 || ci >= cb.CertFamily.Length then false
+    else
+        let off = ledger.ObsPremOff.[0].Idx
+        let h = ledger.ObsPremHash.[0]
+        let mode = if mutation = 42 then CSEQ_INCLUSIVE elif slice then CSEQ_EMPTY_SLICE else CSEQ_INDEX
+        let g = certIndexGoal 0 2 5 0 2 3 (if slice then 4 else 3) mode
+        let live = pkLiveObligationGoal ast ex 0 cb ci 0 2 ObligationKind.ArrBounds 3 ledger.SitePremPool off CSEQ_INDEX_FACTS = g &&
+                   certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_ACCEPTED
+        if mutation = 27 then ast.F1.[1] <- nodeIndex 5
+        elif mutation = 28 then ast.F2.[1] <- nodeIndex 4
+        elif mutation = 42 then ast.F1.[4] <- nodeIndex (-4)
+        elif mutation = 43 then ast.F1.[3] <- nodeIndex (-4)
+        else cb.I64Pool.[cb.CertI64Off.[ci].Idx + 9] <- CSEQ_INCLUSIVE
+        let current = pkLiveObligationGoal ast ex 0 cb ci 0 2 ObligationKind.ArrBounds 3 ledger.SitePremPool off CSEQ_INDEX_FACTS
+        if mutation = 42 || mutation = 43 then
+            live && current <> g && certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED
+        else live && (current <> g || certVerifyBoundOne cb cb.Scratch ci 0 2 h current ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED)
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.premise.only-what-holds@0033
+let changedQuantifier (mutation: int) : bool =
+    let ast = astSoaCreate 16
+    let hdr : int array = Array.zeroCreate 32
+    let ledger = liveCertLedgerCreate 2 2
+    let ex = mutable [3; 4]
+    quantified ast
+    ledger.Enabled.[0] <- 1
+    let range = mutation = 29
+    if range then
+        ast.F2.[1] <- nodeIndex 3
+        ast.F3.[1] <- nodeIndex 4
+        ast.F5.[1] <- 9
+        ast.Kind.[8] <- NodeKind.Int
+        ast.Ty.[8] <- nodeIndex (int PrimType.Int)
+        ast.F1.[8] <- nodeIndex (-2)
+    elif mutation = 31 then
+        ast.Kind.[8] <- NodeKind.Let
+        ast.F4.[8] <- nodeIndex 7
+        ast.F5.[8] <- int PrimType.Int
+        ast.Kind.[9] <- NodeKind.Var
+        ast.Ty.[9] <- nodeIndex (int PrimType.Int)
+        ast.F1.[9] <- nodeIndex 3
+        ast.F4.[9] <- nodeIndex (int VarKind.Local)
+        ast.Definition.[9] <- nodeIndex 9
+        ast.Checks.[0].Contracts.ProofTokens.Binder.[3] <- 17
+        ast.F3.[5] <- nodeIndex 9
+    let count = if range then 1 else 2
+    let ready =
+        if range then ccCoverFact ledger 0 (certMix64 (certMix64 3 4) (certMix64 13 5)) true
+        else fillCases ast ledger
+    if not ready || not (ccVerifyCover ledger hdr ast ex 0 4 5 (int ContractKind.Prove) 1 COVER_FORALL count) then false
+    else
+        let cb = ledger.Buf
+        let ci = ledger.CtCertIdx.[0].Idx
+        if ci < 0 || ci >= cb.CertFamily.Length then false
+        else
+            let g = cb.CertGoalHash.[ci]
+            let b = cb.CertI64Off.[ci].Idx
+            let valid = certCoverMatches cb ci ast ex 1 5 0 g
+            if mutation = 29 then ast.F1.[8] <- nodeIndex (-3)
+            elif mutation = 30 then ast.Checks.[0].Contracts.ProofTokens.Binder.[1] <- 17
+            elif mutation = 31 then ast.F4.[8] <- nodeIndex 4
+            elif mutation = 33 then
+                cb.I32Pool.[cb.CertI32Off.[ci].Idx + 2] <- nodeIndex 1
+                cb.CertI64Len.[ci] <- nodeIndex 3
+            elif mutation = 34 then cb.I64Pool.[b + 3] <- cb.I64Pool.[b + 2]
+            valid && not (certCoverMatches cb ci ast ex 1 5 0 g)
+
+/// @spec-test: rule.saturation.identity@0239, rule.saturation.revision@0239
+let nonemptyReplacement () : bool =
+    let ast = astSoaCreate 8
+    let hdr : int array = Array.zeroCreate 32
+    let ledger = liveCertLedgerCreate 1 1
+    let ex : int array = Array.zeroCreate 0
+    quantified ast
+    ledger.Enabled.[0] <- 1
+    ast.F2.[2] <- nodeIndex 0
+    certSetSyntax ledger.Buf ast ex
+    if not (ccBindEmptyProof ledger ast hdr 0 4 5 (int ContractKind.Prove) 2 1 (pkSkolemKey 2) 0) then false
+    else
+        let cb = ledger.Buf
+        let ci = ledger.CtCertIdx.[0].Idx
+        let g = cb.CertGoalHash.[ci]
+        let h = ledger.CtPremHash.[0]
+        let pos = ledger.CtPremOff.[0].Idx
+        let live = certVerifyBoundOne cb cb.Scratch ci 0 4 h g ledger.SitePremPool pos 1 = CERT_VERDICT_ACCEPTED
+        ast.F2.[2] <- nodeIndex 2
+        live && certVerifyBoundOne cb cb.Scratch ci 0 4 h g ledger.SitePremPool pos 1 = CERT_VERDICT_REJECTED
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+let reorderedArguments (stale: bool) : bool =
+    let ast = astSoaCreate 12
+    let ledger = liveCertLedgerCreate 1 1
+    ledger.Enabled.[0] <- 1
+    ast.Kind.[1] <- NodeKind.Call
+    ast.Kind.[2] <- NodeKind.Param
+    ast.Kind.[3] <- NodeKind.Param
+    ast.Kind.[4] <- NodeKind.Bool
+    let args = mutable [2; 3; 7; 8]
+    let kind = int ContractKind.Require
+    let cts = ast.Checks.[0].Contracts
+    let sym = symStoreCreate 1
+    let tok = tokenSoaCreate 2
+    let old = cts.Operands
+    let _ = phgBeginJudgments cts 12
+    phgStartOperands cts old 0 args
+    cts.Revision <- 27
+    cts.ProofTokens <- tok
+    cts.ProofSym <- Array.create 1 sym
+    cts.Rows.Owner.[0] <- nodeIndex 6
+    cts.Rows.Clause.[0] <- nodeIndex 2
+    cts.Rows.Pred.[0] <- nodeIndex 5
+    cts.Rows.Aux.[0] <- nodeIndex 6
+    cts.Rows.Packed.[0] <- phgCtPacked kind (int ContractDischarge.Proved) 0
+    sym.Core.Fn.DeclNode.[0] <- 5
+    sym.Core.Fn.ParamStart.[0] <- 2
+    sym.Core.Fn.ParamCnt.[0] <- 2
+    ast.Target.[1] <- 0
+    ast.F2.[1] <- nodeIndex 0
+    ast.F3.[1] <- nodeIndex 2
+    ast.F4.[1] <- nodeIndex (int CallKind.User)
+    ast.F5.[1] <- 0
+    ast.Kind.[5] <- NodeKind.DeclFn
+    ast.F2.[5] <- nodeIndex 2
+    ast.F3.[5] <- nodeIndex 2
+    ast.F5.[5] <- 6
+    ast.Kind.[6] <- NodeKind.Require
+    ast.Control.[6] <- 5
+    ast.Owner.[6] <- 0
+    ast.F2.[6] <- nodeIndex 4
+    ast.Control.[4] <- 6
+    ast.Owner.[4] <- 0
+    ast.F1.[4] <- nodeIndex 1
+    ast.Ty.[4] <- nodeIndex (int PrimType.Bool)
+    phgLinkOperand cts.Operands 5 6 (-1)
+    phgLinkOperand cts.Operands 6 4 (-1)
+    let mutable i = 0
+    while i < 2 do
+        decreases (2 - i)
+        ast.Kind.[7 + i] <- NodeKind.Param
+        ast.Control.[7 + i] <- 5
+        ast.Owner.[7 + i] <- 0
+        ast.F1.[7 + i] <- nodeIndex i
+        tok.Start.[i] <- sourceOffset (12 + i)
+        tok.Binder.[i] <- 13 + i
+        phgLinkOperand cts.Operands 5 (7 + i) (-1)
+        phgLinkOperand cts.Operands 1 (2 + i) i
+        i <- i + 1
+    let goal = certComputeGoalHash CGOAL_CONTRACT 0 2 kind 5
+    let formals = mutable [13; 14]
+    let source = sdDescribeApplication ast 0 2 6 kind 5 goal 27 formals args 2
+    let cb = ledger.Buf
+    certSetSyntax cb ast args
+    sdFreezeSupport ledger source
+    let mutable leaf = certMix64 CDAG_STEP_INSTANCE source.Length
+    let mutable j = 0
+    while j < source.Length do
+        decreases (source.Length - j)
+        leaf <- certMix64 leaf source.[j]
+        j <- j + 1
+    let a = certPushI32 cb 1
+    let _ = certPushI32 cb 0
+    let _ = certPushI32 cb 0
+    let _ = certPushI32 cb CDAG_STEP_INSTANCE
+    let _ = certPushI32 cb kind
+    let _ = certPushI32 cb 5
+    let b = certPushI64 cb leaf
+    let _ = certPushI64 cb goal
+    let _ = certPushI64 cb 27
+    let _ = certPushI64 cb 6
+    let p = ledger.BindPremOut
+    let ci = pkCommitAndVerifySinglePrem ledger CFAM_SEQUENT_DAG CDAG_HDR_PLAIN 0 2 6 CGOAL_CONTRACT goal a 6 b 4 (certTopByte cb) 0 leaf p
+    if ci < 0 then false
+    else
+        let live = certVerifyBoundOne cb cb.Scratch ci 0 2 p.[0] goal ledger.SitePremPool p.[1] 1 = CERT_VERDICT_ACCEPTED
+        source.[8] <- 4
+        source.[11] <- 3
+        if stale then ast.Definition.[2] <- nodeIndex 7
+        else
+            source.[9] <- certIndexStorage ast 3
+            source.[12] <- certIndexStorage ast 2
+        // Recompute both copies and the digest after the permutation.
+        j <- 0
+        leaf <- certMix64 CDAG_STEP_INSTANCE source.Length
+        while j < source.Length do
+            decreases (source.Length - j)
+            ledger.SitePremPool.[p.[1] - 1 - source.Length + j] <- source.[j]
+            leaf <- certMix64 leaf source.[j]
+            j <- j + 1
+        cb.I64Pool.[b] <- leaf
+        cb.I64Pool.[cb.CertPremiseOff.[ci].Idx] <- leaf
+        ledger.SitePremPool.[p.[1]] <- leaf
+        let h = certSinglePremiseHash 2 leaf
+        cb.CertPremiseHash.[ci] <- h
+        let current = source.[9] = certIndexStorage ast 3 && source.[12] = certIndexStorage ast 2
+        live && current <> stale && (not stale || not (certApplicationStorage ast args 0 source)) &&
+        certVerifyBoundOne cb cb.Scratch ci 0 2 h goal ledger.SitePremPool p.[1] 1 = CERT_VERDICT_REJECTED
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.saturation.revision@0239, rule.saturation.evidence@0239
+let packedDependencies () : bool =
+    let ast = astSoaCreate 4096
+    let cts = ast.Checks.[0].Contracts
+    let args = Array.create 1 1
+    cts.Operands <- phgOperandGraph 4096 args
+    let graph = cts.Operands
+    let store = certBoundStore 4096 cts.Revision
+    phgLinkOperand graph 2 1 0
+    let mutable valid = true
+    let mutable n = 1
+    while valid && n < 4096 && n < ast.Kind.Length && n < store.Address.Length && n < cts.Operands.FirstOperand.Length do
+        decreases (4096 - n)
+        ast.Kind.[n] <- NodeKind.Unit
+        valid <- certBoundVersion ast cts store n
+        n <- n + 1
+    let inputs : int array = Array.zeroCreate 4
+    inputs.[1] <- 6
+    inputs.[2] <- 63
+    inputs.[3] <- 1 <<< 63
+    let proof = { certNoBoundProof with Inputs = inputs; Store = store }
+    let rev = cts.Revision
+    let control = valid && store.Count > 1 && certBoundInputsCurrent ast args 2 rev proof
+    let cb = certBufCreate 1 1 1 1
+    cb.BoundProofs.[0] <- proof
+    cb.Hdr.[CH_CERT_CNT] <- 1
+    store.ReplayWords <- Array.zeroCreate 64
+    let batch = certBoundInputsIndexed store.ReplayWords ast args 2 rev proof &&
+                certBoundInputsIndexed store.ReplayWords ast args 2 rev proof
+    ast.Aux.[4095] <- 1
+    let changed = not (certBoundInputsCurrent ast args 2 rev proof)
+    certClearReplay cb
+    let fresh = store.ReplayWords.Length = 0 && not (certBoundInputsIndexed store.ReplayWords ast args 2 rev proof)
+    ast.Aux.[4095] <- 0
+    args.[0] <- 3
+    let reordered = not (certBoundInputsCurrent ast args 2 rev proof)
+    args.[0] <- 1
+    // Leave the backing edge intact while truncating the logical operand slice.
+    let words = graph.OperandRoles.[0].ProofWords
+    let mutable truncated = false
+    if words.Length > 0 then
+        let length = words.[0]
+        words.[0] <- length - 1
+        truncated <- not (certBoundInputsCurrent ast args 2 rev proof)
+        words.[0] <- length
+    control && batch && fresh && changed && reordered && truncated && not (certBoundInputsCurrent ast args 2 (rev + 1) proof) &&
+    certBoundInputsCurrent ast args 2 rev proof
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let mutable failure = 0
+    let memo = Memo.sameNode ()
+    if memo <> 0 then
+        Console.writeln "FAIL same-node memo"
+        failure <- 43 + memo
+    if not (packedDependencies ()) then
+        Console.writeln "FAIL packed dependencies"
+        if failure = 0 then failure <- 58
+    let caps = Caps.runCases ()
+    if caps <> 0 then
+        Console.writeln "FAIL demand-grown witnesses"
+        if failure = 0 then failure <- 53 + caps
+    if not (canonical ()) then
+        Console.writeln "FAIL canonical ()"
+        if failure = 0 then failure <- 1
+    if not (sequence () && consumerLinks ()) then
+        Console.writeln "FAIL sequence ()"
+        if failure = 0 then failure <- 2
+    if not (algebraReplay 3 0 1) then
+        Console.writeln "FAIL algebraReplay 3 0 1"
+        if failure = 0 then failure <- 3
+    if not (algebraReplay 1 3 0) then
+        Console.writeln "FAIL algebraReplay 1 3 0"
+        if failure = 0 then failure <- 4
+    if not (algebraReplay 5 1 1) then
+        Console.writeln "FAIL algebraReplay 5 1 1"
+        if failure = 0 then failure <- 5
+    if not (algebraReplay 5 2 1) then
+        Console.writeln "FAIL algebraReplay 5 2 1"
+        if failure = 0 then failure <- 6
+    if not (emptyDomain ()) then
+        Console.writeln "FAIL emptyDomain ()"
+        if failure = 0 then failure <- 7
+    if not (surplusWords ()) then
+        Console.writeln "FAIL surplusWords ()"
+        if failure = 0 then failure <- 8
+    if not (dimensions ()) then
+        Console.writeln "FAIL dimensions ()"
+        if failure = 0 then failure <- 9
+    if not (products ()) then
+        Console.writeln "FAIL products ()"
+        if failure = 0 then failure <- 10
+    if not (cacheBinding ()) then
+        Console.writeln "FAIL cacheBinding ()"
+        if failure = 0 then failure <- 11
+    if not (missingCase ()) then
+        Console.writeln "FAIL missingCase ()"
+        if failure = 0 then failure <- 12
+    if not (coveredItems ()) then
+        Console.writeln "FAIL coveredItems ()"
+        if failure = 0 then failure <- 13
+    if not (speculative ()) then
+        Console.writeln "FAIL speculative ()"
+        if failure = 0 then failure <- 14
+    if not (floatFactors ()) then
+        Console.writeln "FAIL floatFactors ()"
+        if failure = 0 then failure <- 15
+    if not (allocatedDomain ()) then
+        Console.writeln "FAIL allocatedDomain ()"
+        if failure = 0 then failure <- 16
+    if not (sliceMode ()) then
+        Console.writeln "FAIL sliceMode ()"
+        if failure = 0 then failure <- 17
+    if not (returnEndpoints ()) then
+        Console.writeln "FAIL returnEndpoints ()"
+        if failure = 0 then failure <- 18
+    if not (actorReachability ()) then
+        Console.writeln "FAIL actorReachability ()"
+        if failure = 0 then failure <- 19
+    if not (symbolicSlice ()) then
+        Console.writeln "FAIL symbolicSlice ()"
+        if failure = 0 then failure <- 20
+    if not (returnCase 21) then
+        Console.writeln "FAIL reversed return equality"
+        if failure = 0 then failure <- 21
+    if not (returnCase 22) then
+        Console.writeln "FAIL changed return RHS"
+        if failure = 0 then failure <- 22
+    if not (returnCase 23) then
+        Console.writeln "FAIL changed runtime return"
+        if failure = 0 then failure <- 23
+    if not (returnCase 24) then
+        Console.writeln "FAIL rebound result occurrence"
+        if failure = 0 then failure <- 24
+    if not (returnCase 25) then
+        Console.writeln "FAIL replaced owner"
+        if failure = 0 then failure <- 25
+    if not (returnCase 26) then
+        Console.writeln "FAIL stale revision"
+        if failure = 0 then failure <- 26
+    if not (changedBound 27) then
+        Console.writeln "FAIL different receiver"
+        if failure = 0 then failure <- 27
+    if not (changedBound 28) then
+        Console.writeln "FAIL changed index"
+        if failure = 0 then failure <- 28
+    if not (changedQuantifier 29) then
+        Console.writeln "FAIL changed quantified stride"
+        if failure = 0 then failure <- 29
+    if not (changedQuantifier 30) then
+        Console.writeln "FAIL replaced quantified binder"
+        if failure = 0 then failure <- 30
+    if not (changedQuantifier 31) then
+        Console.writeln "FAIL changed captured variable"
+        if failure = 0 then failure <- 31
+    if not (nonemptyReplacement ()) then
+        Console.writeln "FAIL non-empty replacement"
+        if failure = 0 then failure <- 32
+    if not (changedQuantifier 33) then
+        Console.writeln "FAIL deleted coverage child"
+        if failure = 0 then failure <- 33
+    if not (changedQuantifier 34) then
+        Console.writeln "FAIL duplicate coverage child"
+        if failure = 0 then failure <- 34
+    if not (changedBound 35) then
+        Console.writeln "FAIL wrong slice mode"
+        if failure = 0 then failure <- 35
+    if not (reorderedArguments true) then
+        Console.writeln "FAIL reordered arguments with stale storage"
+        if failure = 0 then failure <- 36
+    if not (returnCase 37) then
+        Console.writeln "FAIL changed normalization"
+        if failure = 0 then failure <- 37
+    if not (returnCase 38) then
+        Console.writeln "FAIL worker-local mismatch"
+        if failure = 0 then failure <- 38
+    if not (returnCase 39) then
+        Console.writeln "FAIL worker-local collision"
+        if failure = 0 then failure <- 39
+    if not (returnCase 40) then
+        Console.writeln "FAIL unproved exit"
+        if failure = 0 then failure <- 40
+    if not (reorderedArguments false) then
+        Console.writeln "FAIL reordered arguments with current storage"
+        if failure = 0 then failure <- 41
+    if not (changedBound 42) then
+        Console.writeln "FAIL same-node inclusive upper endpoint"
+        if failure = 0 then failure <- 42
+    if not (changedBound 43) then
+        Console.writeln "FAIL same-node index value"
+        if failure = 0 then failure <- 43
+    if failure = 0 then Console.writeln "PASS Replay 44/44"
+    failure

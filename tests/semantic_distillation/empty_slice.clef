@@ -1,0 +1,6 @@
+/// @spec-test: rule.require.obligation@0038, rule.slice.demand@0067, rule.prove.obligation@0039
+module Fixture
+
+let window (a: int array) : int = a.[5..4].Length
+
+let main () : int = 0

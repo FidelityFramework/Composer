@@ -1,0 +1,19 @@
+/// @spec-test: rule.require.premise@0038, rule.index.required@0062, rule.mutable-storage.reads-same-value@0040, rule.contract.pure@0031
+module Fixture
+
+let writes (a: int array) : bool =
+    if a.Length > 0 then a.[0] <- 7
+    true
+
+let inlineCase (a: int array) : int =
+    require (writes a)
+    0
+
+// Extracted
+let wrapped (a: int array) : bool = writes a
+
+let helperCase (a: int array) : int =
+    require (wrapped a)
+    0
+
+let main () : int = 0

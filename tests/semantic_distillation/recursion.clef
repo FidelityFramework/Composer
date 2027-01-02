@@ -1,0 +1,10 @@
+/// @spec-test: rule.recursive.decreases-in-contract@0037
+module Fixture
+
+let rec forever (i: int) : bool =
+    forever i
+let bad (i: int) : int =
+    require (forever i)
+    0
+
+let main () : int = 0

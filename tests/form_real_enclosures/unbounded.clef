@@ -1,0 +1,15 @@
+/// @spec-test: rule.require.premise@0038, rule.real-selection.unobservable-refused@0171
+module Fixture
+
+// A known argument at one call cannot cover another caller or an unused body.
+let scale (x: float) : float = x * 1.75
+
+let bounded (x: float) : float =
+    require (x = 0.75)
+    scale x
+
+let unbounded (y: float) : float = scale y
+
+let unused (x: float) : float = x + 0.5
+
+let main () : int = 0

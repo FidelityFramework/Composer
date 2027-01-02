@@ -1,0 +1,25 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+type Choice = | Found of int | Missing
+
+let inlineCase (x: int) : int =
+    require (x > 0)
+    prove (
+        match Choice.Found x with
+        | Choice.Found n -> n > 0
+        | Choice.Missing -> false)
+    0
+
+// Extracted
+let extract (x: int) : bool =
+    match Choice.Found x with
+    | Choice.Found n -> n > 0
+    | Choice.Missing -> false
+
+let helperCase (x: int) : int =
+    require (x > 0)
+    prove (extract x)
+    0
+
+let main () : int = 0

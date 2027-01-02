@@ -1,0 +1,12 @@
+/// @spec-test: rule.require.obligation@0038, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let need (x: int) (y: int) : int =
+    require (x - y = 1)
+    x
+
+let good (i: int) : int =
+    require (i >= -100 && i <= 100)
+    need (i + 1) i
+
+let main () : int = 0

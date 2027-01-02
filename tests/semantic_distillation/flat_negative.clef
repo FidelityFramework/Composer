@@ -1,0 +1,10 @@
+/// @spec-test: rule.index.required@0062, rule.arithmetic.integer-exact@0044
+module Fixture
+
+let flatIdx (r: int) (c: int) (stride: int) : int = r * stride + c
+
+let bad (a: int array) (stride: int) : int =
+    require (-8 <= stride && stride < 0 && a.Length >= 8)
+    a.[flatIdx 1 0 stride]
+
+let main () : int = 0

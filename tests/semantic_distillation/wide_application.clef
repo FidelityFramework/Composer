@@ -1,0 +1,14 @@
+/// @spec-test: rule.saturation.unbounded@0239, rule.saturation.identity@0239, rule.prove.obligation@0039
+module Fixture
+
+type Packet =
+    | Fields of int * int * int * int * int * int
+
+let packet (a: int) (b: int) (c: int) (d: int) (e: int) (f: int) : Packet =
+    Fields (a, b, c, d, e, f)
+
+let checkPacket (x: int) : int =
+    prove (packet 0 1 2 3 4 x = Fields (0, 1, 2, 3, 4, x))
+    x
+
+let main () : int = 0

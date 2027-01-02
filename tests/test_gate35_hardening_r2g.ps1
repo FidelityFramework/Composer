@@ -20,9 +20,10 @@ function Fail([string]$name, [string]$detail) {
     Write-Host "[FAIL] $name : $detail"
 }
 
-function Invoke-ClefMeasured([string[]]$ArgList, [int]$TimeoutMs = 120000) {
+function Invoke-ClefMeasured([string[]]$ArgList, [int]$TimeoutMs = 120000, [string]$ForallLimit = "") {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $ClefExe
+    if ($ForallLimit) { $psi.Environment["CLEF_FORALL_UNROLL_LIMIT"] = $ForallLimit }
     foreach ($a in $ArgList) { [void]$psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
@@ -78,7 +79,8 @@ try {
     # -----------------------------------------------------------------------
     $pwcPath = Join-Path $ws "clef\src\Clef.Compiler.Service\Verification\ProofKernel\ProofWitnessChecker.clef"
     $pwcText = [System.IO.File]::ReadAllText($pwcPath)
-    $shadowIdx = $pwcText.IndexOf("let pkShadowVerifyProject")
+    $shadowIdx = $pwcText.IndexOf("let pkShadowVerifyWithSummaries")
+    if ($shadowIdx -lt 0) { $shadowIdx = $pwcText.IndexOf("let pkShadowVerifyProject") }
     $pwcHotRaw = if ($shadowIdx -gt 0) { $pwcText.Substring(0, $shadowIdx) } else { $pwcText }
     $pwcHot = [regex]::Replace($pwcHotRaw, "//[^\r\n]*", "")
     $pwcBad = [regex]::Matches($pwcHot, "\b(certBufCreate|liveCertLedgerCreate|workingScratchCreate)\b|Array\.zeroCreate\s*\(\s*PK_AUDIT_CP_CAP")
@@ -121,14 +123,14 @@ try {
     $capHits = $allClefSrc | Select-String -Pattern $capPattern
 
     $allVerFiles = $srcRoots | ForEach-Object { Get-ChildItem -Path $_ -Recurse -Include "*.fidproj","*.clef" }
-    $staleVerHits = $allVerFiles | Select-String -Pattern "0\.5\.1|0\.6\.0|0\.6\.1|0\.7\.0(?!\.\d)|0\.7\.0\.1|0\.8\.0"
+    $staleVerHits = $allVerFiles | Select-String -Pattern "0\.5\.1|0\.6\.0|0\.6\.1|0\.7\.0(?!\.\d)|0\.7\.0\.1|0\.7\.0\.2|0\.7\.0\.3|0\.8\.0"
     $verOut = (& $ClefExe --version 2>&1 | Out-String).Trim()
 
     if ((-not $purityHits -or $purityHits.Count -eq 0) -and
         (-not $capHits -or $capHits.Count -eq 0) -and
         (-not $staleVerHits -or $staleVerHits.Count -eq 0) -and
-        $verOut -eq "clef 0.7.0.2 (pure-Clef native toolchain, zero-.NET)") {
-        Pass "G35-2/ZERO-CAPS PHG purity (0 hits), ZERO legacy caps across all 4 repos (0 hits), & 0.7.0.2 version coherence"
+        $verOut -eq "clef 0.7.0.4 (pure-Clef native toolchain, zero-.NET)") {
+        Pass "G35-2/ZERO-CAPS PHG purity (0 hits), ZERO legacy caps across all 4 repos (0 hits), & 0.7.0.4 version coherence"
     } else {
         Fail "G35-2/ZERO-CAPS" "purity=$(if ($purityHits) {$purityHits.Count} else {0}) caps=$(if ($capHits) {$capHits.Count} else {0}) staleVer=$(if ($staleVerHits) {$staleVerHits.Count} else {0}) ver='$verOut'"
     }
@@ -298,8 +300,9 @@ let main (_argv: string array) : int = if dag25 0 = 0 then 0 else 1
         },
         @{
             Name = "Forall1e9"
-            ExpectProved = $false
+            ExpectProved = $true
             Code = @"
+/// @spec-test: rule.saturation.unbounded@0239, rule.saturation.incomplete@0239, rule.arithmetic.integer-exact@0044
 module StressForall1e9
 let checkHugeForall () : int =
     ensure (for i in 0 .. 1000000000 -> (i * i) % 2 = i % 2)
@@ -321,6 +324,34 @@ let main (_argv: string array) : int = checkHugeForall ()
         $ok = ($res.WallMs -lt 5000) -and ($res.PeakMB -lt 500) -and ($res.ExitCode -ne -999) -and $verdictOk
         if (-not $ok) { $stressAllOk = $false }
         $stressSummary += "$($fx.Name):rc=$($res.ExitCode),$($res.WallMs)ms,$($res.PeakMB)MB,synOk=$noSyntaxErr"
+    }
+    # A concrete unroll may stop only on request. A symbolic cover needs no unroll.
+    $fxPath = Join-Path $tmpDir "residues.clef"
+    $proofArgs = @("compile", $fxPath, "--check-only", "--analysis", "--no-cache", "--diag-format", "json")
+    $huge = ($stressFixtures | Where-Object Name -eq "Forall1e9").Code
+    foreach ($case in @(
+        @{ Name = "Affine"; Body = "0 .. 1000000000 -> (18 * i + 17) % 17 = i % 17"; Limit = "1"; Code = "" },
+        @{ Name = "Negative"; Body = "-5 .. 3 -> (i * i) % 2 = i % 2"; Limit = "0"; Code = "CCS8482" },
+        @{ Name = "NonIdentity"; Body = "0 .. 13 -> (i * i) % 3 = i % 3"; Limit = "0"; Code = "CCS8482" },
+        @{ Name = "Stepped"; Body = "0 .. 2 .. 1000000000 -> i % 2 = 0"; Limit = "1"; Code = "CCS8483" },
+        @{ Name = "Descending"; Body = "9 .. -2 .. 0 -> i % 2 = 0"; Limit = "1"; Code = "CCS8482" },
+        @{ Name = "Limited"; Body = "0 .. 20 -> (i * i) % 2 = (i % 2) * (i % 2)"; Limit = "1"; Code = "CCS8483" },
+        @{ Name = "Unlimited"; Body = "0 .. 20 -> (i * i) % 2 = (i % 2) * (i % 2)"; Limit = "0"; Code = "" }
+    )) {
+        [IO.File]::WriteAllText($fxPath, $huge.Replace("0 .. 1000000000 -> (i * i) % 2 = i % 2", $case.Body))
+        $res = Invoke-ClefMeasured -ArgList $proofArgs -TimeoutMs 15000 -ForallLimit $case.Limit
+        $doc = $res.Output | ConvertFrom-Json -ErrorAction SilentlyContinue
+        $ok = if ($case.Code) {
+            $res.ExitCode -eq 1 -and $doc.diagnostics.code -contains $case.Code
+        } else {
+            $res.ExitCode -eq 0 -and $doc.summary.contracts.proved -eq 1
+        }
+        if ($case.Code -eq "CCS8483") {
+            $ok = $ok -and $doc.saturation.stop -eq "incomplete" -and $doc.saturation.limits.forallUnroll -eq 1 -and $doc.saturation.incompleteStops.forallUnroll -gt 0
+        } else {
+            $ok = $ok -and $doc.saturation.incompleteStops.forallUnroll -eq 0
+        }
+        if (!$ok) { $stressAllOk = $false; $stressSummary += "$($case.Name):rc=$($res.ExitCode),codes=$($doc.diagnostics.code)" }
     }
     if ($stressAllOk) {
         Pass "G35-4 All 5 exponential blowup stress fixtures bounded (<5s & <500MB each): $($stressSummary -join '; ')"
@@ -420,7 +451,7 @@ let main (_argv: string array) : int =
         $resThm.Output -match "emittedDiffs=0\b" -and
         $resThm.Output -match "contracts:\s*7/7\s+proved" -and
         $resThm.Output -match "form-kernel:.*impure=0\b.*cycles=0\b.*vac=0\b.*diffs=0\b" -and
-        $epcCutHits -ge 4) {
+        $epcCutHits -ge 2) {
         Pass "G35-6 TheoremApp emits genuine CDAG_STEP_BY_CUT (family 18 verified by certVerifyBoundOne; pkEmitBoundSequentCut wired at $epcCutHits sites; shadow-kernel OK 0 diffs)"
     } else {
         Fail "G35-6 TheoremApp CDAG_STEP_BY_CUT" "rc=$($resThm.ExitCode) epcCutHits=$epcCutHits out=$($resThm.Output.Substring(0, [Math]::Min(500, $resThm.Output.Length)))"

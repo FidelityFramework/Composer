@@ -1,0 +1,18 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038
+module Fixture
+
+let inlineCase (p: bool) (q: bool) : int =
+    require ((p || q) && not p)
+    prove (q)
+    0
+
+// Extracted
+let extract (p: bool) (q: bool) : bool =
+    (p || q) && not p
+
+let helperCase (p: bool) (q: bool) : int =
+    require (extract p q)
+    prove (q)
+    0
+
+let main () : int = 0

@@ -1,0 +1,13 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Buffer = { Start: int array; Source: int array }
+
+let tokStart (t: Buffer) (k: int) : int =
+    require (0 <= k && k < t.Start.Length)
+    t.Start.[k]
+
+let bad (t: Buffer) : int =
+    tokStart t t.Start.Length
+
+let main () : int = 0

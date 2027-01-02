@@ -1,0 +1,9 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+let inBounds (i: int) (n: int) : bool = 0 <= i && i < n
+
+let bad (a: int array) : int =
+    if not (inBounds a.Length a.Length) then a.[a.Length] else 0
+
+let main () : int = 0

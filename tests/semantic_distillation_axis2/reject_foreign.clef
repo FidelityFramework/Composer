@@ -1,0 +1,18 @@
+/// @spec-test: rule.require.premise@0038, rule.contract.pure@0031
+module Fixture
+
+[<FidelityExtern("c", "getchar", Ret = Sint32)>]
+val readChar () : int
+
+let inlineCase () : int =
+    require (readChar () >= 0)
+    0
+
+// Extracted
+let ready () : bool = readChar () >= 0
+
+let helperCase () : int =
+    require (ready ())
+    0
+
+let main () : int = 0

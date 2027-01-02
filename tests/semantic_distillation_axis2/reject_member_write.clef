@@ -1,0 +1,19 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038, rule.mutable-storage.reads-same-value@0040
+module Fixture
+
+let inlineCase (a: int array) : int =
+    require (not (for x in a -> not (x >= 0)))
+    a.[0] <- -1
+    prove (not (for x in a -> not (x >= 0)))
+    0
+
+// Extracted
+require claim (a: int array) = not (for x in a -> not (x >= 0))
+
+let helperCase (a: int array) : int =
+    require (not (for x in a -> not (x >= 0)))
+    a.[0] <- -1
+    prove (claim a)
+    0
+
+let main () : int = 0

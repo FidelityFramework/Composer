@@ -1,0 +1,22 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.arena.alloc-capacity-required@0223
+module Fixture
+
+let inlineCase (n: int) : int =
+    require (0 <= n && n <= 100)
+    let arena = Arena.create (2 * (n + 1))
+    let items : View<int> = Arena.alloc arena (2 * n + 2)
+    items.Length
+
+// Extracted
+let capacity (n: int) : int =
+    require (0 <= n && n <= 100)
+    ensure fun r -> 2 <= r && r <= 202
+    2 * (n + 1)
+
+let helperCase (n: int) : int =
+    require (0 <= n && n <= 100)
+    let arena = Arena.create (2 * n + 2)
+    let items : View<int> = Arena.alloc arena (capacity n)
+    items.Length
+
+let main () : int = 0

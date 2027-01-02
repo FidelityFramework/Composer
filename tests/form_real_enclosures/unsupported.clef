@@ -1,0 +1,17 @@
+/// @spec-test: rule.power.real-exponent-value@0098, rule.real-selection.unobservable-refused@0171
+module Fixture
+
+// The power is a distinct primitive. An addition envelope cannot settle it.
+let power (x: float) : float =
+    require (x = 1.25)
+    x ** 2.0
+
+// The escaping function can receive arguments other than the known direct use.
+let offset (x: float) : float = x + 0.25
+let expose () = offset
+
+let direct (x: float) : float =
+    require (x = 1.0)
+    offset x
+
+let main () : int = 0

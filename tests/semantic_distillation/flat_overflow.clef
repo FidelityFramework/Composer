@@ -1,0 +1,11 @@
+/// @spec-test: rule.arithmetic.integer-exact@0044, rule.ensure.obligation@0038
+module Fixture
+
+let flatIdx (r: int) (c: int) (stride: int) : int = r * stride + c
+
+let bad (r: int) : int =
+    require (r > 0)
+    ensure fun result -> result > 0
+    flatIdx r 0 4
+
+let main () : int = 0

@@ -1,0 +1,49 @@
+/// @spec-test: rule.saturation.dependencies@0239, rule.lemma.at-module-level@0039, rule.contracts.erased-clauses-proof-only@0038
+module Fixture
+
+let reference (xs: int array) : int =
+    let mutable i = 0
+    let mutable count = 0
+    while i < xs.Length do
+        count <- count + 2
+        i <- i + 1
+    count
+
+let inlineCase (xs: int array) : int =
+    let mutable i = 0
+    let mutable count = 0
+    while i < xs.Length - 1 do
+        count <- count + 4
+        i <- i + 2
+    while i < xs.Length do
+        count <- count + 2
+        i <- i + 1
+    count
+
+prove alignedInline (xs: int array) =
+    require (0 <= xs.Length && xs.Length <= 1024)
+    (Trace.of (inlineCase xs), Trace.of (reference xs))
+    |> Trace.alignLoops (1, 2) (fun a b -> a * 2 = b)
+    |> Trace.ensureSameResult
+
+// Extracted
+let before (i: int) (n: int) : bool = i < n
+
+let helperCase (xs: int array) : int =
+    let mutable i = 0
+    let mutable count = 0
+    while i < xs.Length - 1 do
+        count <- count + 4
+        i <- i + 2
+    while before i xs.Length do
+        count <- count + 2
+        i <- i + 1
+    count
+
+prove alignedHelper (xs: int array) =
+    require (0 <= xs.Length && xs.Length <= 1024)
+    (Trace.of (helperCase xs), Trace.of (reference xs))
+    |> Trace.alignLoops (1, 2) (fun a b -> a * 2 = b)
+    |> Trace.ensureSameResult
+
+let main () : int = 0

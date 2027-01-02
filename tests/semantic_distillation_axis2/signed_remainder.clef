@@ -1,0 +1,17 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039
+module Fixture
+
+let inlineCase (x: int) : int =
+    require (x = -7)
+    prove (x % 3 = -1)
+    0
+
+// Extracted
+let residue (x: int) : int = x % 3
+
+let helperCase (x: int) : int =
+    require (x = -7)
+    prove (residue x = -1)
+    0
+
+let main () : int = 0

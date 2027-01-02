@@ -1,0 +1,13 @@
+/// @spec-test: rule.mutable-storage.reads-same-value@0040, rule.index.required@0062
+module Fixture
+
+type Table = { Items: int array }
+
+let read (t: Table) (pStart: int) (initial: int) : int =
+    let mutable p = initial
+    if pStart + p >= 0 && pStart + p < t.Items.Length then
+        p <- p + 1
+        t.Items.[pStart + p]
+    else 0
+
+let main () : int = 0

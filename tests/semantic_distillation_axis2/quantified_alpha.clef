@@ -1,0 +1,17 @@
+/// @spec-test: rule.saturation.equivalence@0239, rule.prove.obligation@0039, rule.require.premise@0038, rule.ensure.obligation@0038
+module Fixture
+
+let inlineCase (a: int array) (x: int) : int =
+    require (for x in a -> x >= 0)
+    prove (for y in a -> y >= 0)
+    0
+
+// Extracted
+require positive (xs: int array) (x: int) = for z in xs -> z >= 0
+
+let helperCase (a: int array) (x: int) : int =
+    require (for x in a -> x >= 0)
+    prove (positive a x)
+    0
+
+let main () : int = 0

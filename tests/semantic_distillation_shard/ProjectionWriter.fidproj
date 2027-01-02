@@ -1,0 +1,21 @@
+[package]
+name = "ProjectionWriter"
+version = "0.7.0.4"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+PHG = { path = "../../../PHG/src/PHG/PHG.fidproj" }
+Clef.Arena = { path = "../../../clef/src/Clef.Arena/Clef.Arena.fidproj" }
+Data = { path = "../../../Data/clef/Data.fidproj" }
+Composer.Hosting = { path = "../../src/Composer.Hosting/Composer.Hosting.fidproj" }
+
+[build]
+output_kind = "executable"
+sources = [
+    "ProjectionWriter.clef"
+]

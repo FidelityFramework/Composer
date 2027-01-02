@@ -1,0 +1,19 @@
+/// @spec-test: rule.prove.obligation@0039, rule.require.premise@0038, rule.index.required@0062
+module Fixture
+
+let inlineCase (a: int array) (i: int) : int =
+    require (0 <= i && i < a.Length)
+    require (for x in a -> x >= 0)
+    prove (a.[i] >= 0)
+    0
+
+// Extracted
+require nonnegative (a: int array) = for x in a -> x >= 0
+
+let helperCase (a: int array) (i: int) : int =
+    require (0 <= i && i < a.Length)
+    require (nonnegative a)
+    prove (a.[i] >= 0)
+    0
+
+let main () : int = 0
