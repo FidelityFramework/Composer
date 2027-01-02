@@ -1,0 +1,86 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Tokens =
+    { Kind: int array
+      Start: int array
+      Len: int array
+      Meta: int array
+      Binder: int array
+      Shadowed: int array
+      Count: int array }
+    invariant (Count.Length = 1 && Kind.Length = Start.Length && Kind.Length = Len.Length && Kind.Length = Meta.Length && Kind.Length = Binder.Length && Kind.Length = Shadowed.Length)
+
+let create (n: int) : Tokens =
+    require (n > 0)
+    ensure fun r -> r.Kind.Length = n
+    { Kind = Array.zeroCreate n
+      Start = Array.zeroCreate n
+      Len = Array.zeroCreate n
+      Meta = Array.zeroCreate n
+      Binder = Array.zeroCreate n
+      Shadowed = Array.zeroCreate n
+      Count = Array.zeroCreate 1 }
+
+let append (t: Tokens) (k: int) : bool =
+    let i = t.Count.[0]
+    if i < 0 || i >= t.Kind.Length then false
+    else
+        t.Kind.[i] <- k
+        t.Start.[i] <- i + 10
+        t.Len.[i] <- i + 20
+        t.Meta.[i] <- i + 30
+        t.Binder.[i] <- i + 40
+        t.Shadowed.[i] <- i + 50
+        t.Count.[0] <- i + 1
+        true
+
+let compact (t: Tokens) : bool =
+    let n = t.Count.[0]
+    if n < 0 || n > t.Kind.Length then false
+    else
+        let mutable r = 0
+        let mutable w = 0
+        while r < n do
+            invariant (0 <= w && w <= r && r <= n)
+            decreases (n - r)
+            if t.Kind.[r] <> -1 then
+                t.Kind.[w] <- t.Kind.[r]
+                t.Start.[w] <- t.Start.[r]
+                t.Len.[w] <- t.Len.[r]
+                t.Meta.[w] <- t.Meta.[r]
+                t.Binder.[w] <- t.Binder.[r]
+                t.Shadowed.[w] <- t.Shadowed.[r]
+                w <- w + 1
+            r <- r + 1
+        t.Count.[0] <- w
+        true
+
+let restore (src: Tokens) (dst: Tokens) : bool =
+    let n = src.Count.[0]
+    if n < 0 || n > src.Kind.Length || n > dst.Kind.Length then false
+    else
+        let mutable i = 0
+        while i < n do
+            dst.Kind.[i] <- src.Kind.[i]
+            dst.Start.[i] <- src.Start.[i]
+            dst.Len.[i] <- src.Len.[i]
+            dst.Meta.[i] <- src.Meta.[i]
+            dst.Binder.[i] <- 0
+            dst.Shadowed.[i] <- 0
+            i <- i + 1
+        dst.Count.[0] <- n
+        true
+
+let main () : int =
+    let small = create 2
+    let ok = append small 7 && append small (-1) && not (append small 9)
+    let retry = create 3
+    if not ok || small.Count.[0] <> 2 || retry.Count.[0] <> 0 then 1
+    elif not (append retry 7 && append retry (-1) && append retry 9) then 2
+    else
+        if not (compact retry) || retry.Count.[0] <> 2 || retry.Binder.[1] <> 42 || retry.Shadowed.[1] <> 52 then 3
+        elif not (restore retry small) || small.Count.[0] <> 2 then 4
+        elif small.Kind.[0] <> 7 || small.Kind.[1] <> 9 || small.Start.[1] <> 12 || small.Len.[1] <> 22 || small.Meta.[1] <> 32 then 5
+        elif small.Binder.[0] <> 0 || small.Shadowed.[0] <> 0 || small.Binder.[1] <> 0 || small.Shadowed.[1] <> 0 then 6
+        else 0

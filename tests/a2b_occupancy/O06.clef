@@ -1,0 +1,14 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Strings = { Entries: int; Off: int array; Len: int array; Bytes: int array; Filled: int }
+    invariant (0 <= Entries && Entries <= Off.Length && Len.Length = Off.Length && 0 <= Filled && Filled <= Bytes.Length)
+
+let read (s: Strings) (i: int) : int =
+    if 0 <= i && i < s.Entries then
+        let start = s.Off.[i]
+        let width = s.Len.[i]
+        if 0 <= start && start < s.Filled && 0 < width && width <= s.Filled - start then s.Bytes.[start] else 0
+    else 0
+
+let main () : int = 0

@@ -600,7 +600,7 @@ let isJsirOptTy (ty: int) : bool =
 /// @spec-rule: rule.option.jsir-erasure-sound@0187, rule.js-boundary.absence-mapping@0180
 let isJsirNestedOptTy (ty: int) (sym: SymStore) : bool =
     if ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-        let inner = sym.Aux.Opt.[ty - (int TypeRange.OptBase)]
+        let inner = sym.Aux.Opt.Data.[ty - (int TypeRange.OptBase)]
         inner >= (int TypeRange.OptBase) && inner < (int TypeRange.ResBase)
     else false
 
@@ -2395,7 +2395,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let vId =
                     if ck = (int CallKind.ArenaTryAllocFill) && argCnt >= 3 then emitJsirExpr ex.[argStart + 2] src tok ast ex sym strBuf st out
                     else
-                        let innerTy = if (astEffTy ast (o)) >= (int TypeRange.OptBase) && (astEffTy ast (o)) < (int TypeRange.ResBase) then sym.Aux.Opt.[(astEffTy ast (o)) - (int TypeRange.OptBase)] else (int PrimType.Int)
+                        let innerTy = if (astEffTy ast (o)) >= (int TypeRange.OptBase) && (astEffTy ast (o)) < (int TypeRange.ResBase) then sym.Aux.Opt.Data.[(astEffTy ast (o)) - (int TypeRange.OptBase)] else (int PrimType.Int)
                         let eTy = mlirRepTy sym (contiguousElemTy sym innerTy)
                         if eTy = (int PrimType.Bool) then emitJsirBoolLit false st out
                         elif isBitPackedTy sym eTy && recLayoutTotalBits sym (eTy - (int TypeRange.RecBase)) > 32 then emitJsirCall1 "BigInt" (emitJsirNumLit 0 st out) st out
@@ -7146,7 +7146,7 @@ let emitJsirFileWithCtx (emitCtx: BackendEmitCtx) (runEntry: bool) (src: int arr
     emitStr out st "\"jsir.file\"() <{comments = []}> ({\n"
     emitStr out st "\"jsir.program\"() <{source_type = \"module\"}> ({\n"
     // Phase 4: Emit top-level ES module imports (`cloudflare:workers` DurableObject + `[<JsBridge(...)>]` installers)
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let mutable needDurableObjectImport = false
     let mutable scanFi = 0
     while scanFi < fnCnt do
@@ -7198,7 +7198,7 @@ let emitJsirFileWithCtx (emitCtx: BackendEmitCtx) (runEntry: bool) (src: int arr
         if (eFl &&& (int FnFlag.JsExportDefault)) <> 0 then
             hasExportDefault <- true
         edi <- edi + 1
-    let cCnt = st.[(stSlotIdx StateSlot.ConstCnt)]
+    let cCnt = sym.Core.Const.Used
     let mutable ci = 0
     while ci < cCnt do
         let co = ci

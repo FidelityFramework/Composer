@@ -1,0 +1,15 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Region = { mutable Lo: int; mutable Hi: int }
+    invariant (Lo <= Hi)
+
+let observe (a: Region) : int = a.Lo
+
+let broken (a: Region) : int =
+    a.Lo <- 20
+    let seen = observe a
+    a.Hi <- 30
+    seen
+
+let main () : int = 0

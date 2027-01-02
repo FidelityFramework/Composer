@@ -1,0 +1,14 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Rows = { Used: int; Keys: int array; Data: int array }
+    invariant (0 <= Used && Used <= Keys.Length && Data.Length = Keys.Length)
+
+type Owner = { mutable Current: Rows }
+
+let replace (a: Owner) (next: Rows) (i: int) : int =
+    let old = a.Current
+    a.Current <- next
+    if 0 <= i && i < a.Current.Used then old.Data.[i] else 0
+
+let main () : int = 0

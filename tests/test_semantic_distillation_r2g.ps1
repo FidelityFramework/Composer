@@ -6,16 +6,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $dir = Join-Path $PSScriptRoot 'semantic_distillation'
-$python = Get-Command python3, python -CommandType Application -ErrorAction SilentlyContinue |
-    Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' } | Select-Object -First 1
-if (!$python) { throw 'Python 3 is required to validate the compiler JSON and proof dossiers.' }
 if (!$FixturesOnly -and !$PairedOnly) {
     & dotnet fsi --nologo --exec (Join-Path $PSScriptRoot 'check_semantic_distillation_retirement.fsx')
     if ($LASTEXITCODE -ne 0) { throw 'Semantic distillation retirement gate failed' }
 }
 $extra = @()
 if ($PairedOnly) { $extra += '--paired-only' }
-& $python.Source (Join-Path $PSScriptRoot 'test_semantic_distillation_r2g.py') --compiler $ClefExe @extra
+& dotnet fsi --nologo --exec (Join-Path $PSScriptRoot 'test_semantic_distillation_r2g.fsx') --compiler $ClefExe @extra
 $fixtureExit = $LASTEXITCODE
 if (!$FixturesOnly -and !$PairedOnly) {
     $outDir = Join-Path $PSScriptRoot '../obj/semantic_distillation'

@@ -1,0 +1,56 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Elements =
+    { SigIdx: int array
+      C1: int array
+      C2: int array
+      C3: int array
+      Node1: int array
+      CsTpStart: int array
+      CsTpCnt: int array
+      Count: int array }
+    invariant (Count.Length = 1 && SigIdx.Length = C1.Length && SigIdx.Length = C2.Length && SigIdx.Length = C3.Length && SigIdx.Length = Node1.Length && SigIdx.Length = CsTpStart.Length && SigIdx.Length = CsTpCnt.Length)
+
+let append (s: Elements) (signatureId: int) : int =
+    let i = s.Count.[0]
+    if i < 0 || i >= s.SigIdx.Length then -1
+    else
+        s.SigIdx.[i] <- signatureId
+        s.C1.[i] <- 10
+        s.C2.[i] <- 20
+        s.C3.[i] <- 30
+        s.Node1.[i] <- 40
+        s.CsTpStart.[i] <- 0
+        s.CsTpCnt.[i] <- 0
+        s.Count.[0] <- i + 1
+        i
+
+let rollback (s: Elements) (keep: int) : bool =
+    if keep < 0 || keep > s.Count.[0] then false
+    else
+        s.Count.[0] <- keep
+        true
+
+let main () : int =
+    let s : Elements =
+        { SigIdx = Array.zeroCreate 2
+          C1 = Array.zeroCreate 2
+          C2 = Array.zeroCreate 2
+          C3 = Array.zeroCreate 2
+          Node1 = Array.zeroCreate 2
+          CsTpStart = Array.zeroCreate 2
+          CsTpCnt = Array.zeroCreate 2
+          Count = Array.zeroCreate 1 }
+    let first = append s 7
+    let saved = s.Count.[0]
+    let second = append s 8
+    s.CsTpStart.[1] <- 5
+    s.CsTpCnt.[1] <- 3
+    if first <> 0 || saved <> 1 || second <> 1 || s.Count.[0] <> 2 then 1
+    elif not (rollback s saved) || s.Count.[0] <> 1 then 2
+    elif rollback s 2 || rollback s (-1) || s.Count.[0] <> 1 then 3
+    elif append s 9 <> 1 || s.Count.[0] <> 2 then 4
+    elif s.SigIdx.[0] <> 7 || s.SigIdx.[1] <> 9 || s.CsTpStart.[1] <> 0 || s.CsTpCnt.[1] <> 0 then 5
+    elif s.C1.[1] <> 10 || s.C2.[1] <> 20 || s.C3.[1] <> 30 || s.Node1.[1] <> 40 then 6
+    else 0

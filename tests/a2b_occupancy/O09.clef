@@ -1,0 +1,52 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Columns =
+    { Key: int array
+      Value: int array }
+    invariant (Key.Length = Value.Length)
+
+type Rows =
+    { mutable Data: Columns
+      Count: int array }
+    invariant (Count.Length = 1)
+
+let append (s: Rows) (key: int) : bool =
+    let n = s.Count.[0]
+    let cols = s.Data
+    let cap = cols.Key.Length
+    if n < 0 || n > cap || cap < 1 then false
+    elif n < cap then
+        cols.Key.[n] <- key
+        cols.Value.[n] <- -key
+        s.Count.[0] <- n + 1
+        true
+    elif cap > 4611686018427387903 then false
+    else
+        let keys : int array = Array.zeroCreate (cap * 2)
+        let values : int array = Array.zeroCreate (cap * 2)
+        Array.blit cols.Key 0 keys 0 n
+        Array.blit cols.Value 0 values 0 n
+        keys.[n] <- key
+        values.[n] <- -key
+        s.Data <- { Key = keys; Value = values }
+        s.Count.[0] <- n + 1
+        true
+
+let main () : int =
+    let s : Rows =
+        { Data = { Key = Array.zeroCreate 64; Value = Array.zeroCreate 64 }
+          Count = Array.zeroCreate 1 }
+    let mutable i = 0
+    let mutable ok = true
+    while i <= 256 && ok do
+        let expected = if i < 64 then 64 elif i < 128 then 128 elif i < 256 then 256 else 512
+        ok <- append s (i + 1) && s.Count.[0] = i + 1 && s.Data.Key.Length = expected && s.Data.Value.Length = expected
+        i <- i + 1
+    let result = s.Data
+    let mutable j = 0
+    while j < result.Key.Length && ok do
+        let expected = if j < i then j + 1 else 0
+        ok <- result.Key.[j] = expected && result.Value.[j] = -expected
+        j <- j + 1
+    if ok && j = 512 && s.Count.[0] = 257 then 0 else 1

@@ -1,0 +1,38 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Table =
+    { Used: int
+      NameOff: int array
+      NameLen: int array
+      DeclNode: int array
+      ParamStart: int array
+      ParamCnt: int array
+      RetTy: int array
+      Flags: int array
+      Aux: int array
+      ExternCt: int array
+      MutualGrp: int array
+      OpenSnap: int array
+      MemConstr: int array }
+    invariant (0 <= Used && Used <= NameOff.Length && NameLen.Length = NameOff.Length && DeclNode.Length = NameOff.Length && ParamStart.Length = NameOff.Length && ParamCnt.Length = NameOff.Length && RetTy.Length = NameOff.Length && Flags.Length = NameOff.Length && Aux.Length = NameOff.Length && ExternCt.Length = NameOff.Length && MutualGrp.Length = NameOff.Length && OpenSnap.Length = NameOff.Length && MemConstr.Length = NameOff.Length)
+
+type Owner = { Store: Table }
+
+let scan (t: Owner) : int =
+    let mutable i = 0
+    let mutable sum = 0
+    while 0 <= i && t.Store.Used > i do
+        sum <- sum + t.Store.NameOff.[i] + t.Store.NameLen.[i] + t.Store.DeclNode.[i] + t.Store.ParamStart.[i] + t.Store.ParamCnt.[i] + t.Store.RetTy.[i] + t.Store.Flags.[i] + t.Store.Aux.[i] + t.Store.ExternCt.[i] + t.Store.MutualGrp.[i] + t.Store.OpenSnap.[i] + t.Store.MemConstr.[i]
+        i <- i + 1
+    sum
+
+let equivalent (t: Owner) : int =
+    let mutable i = 0
+    let mutable sum = 0
+    while 0 <= i && t.Store.Used - 1 >= i do
+        sum <- sum + t.Store.NameOff.[i] + t.Store.NameLen.[i] + t.Store.DeclNode.[i] + t.Store.ParamStart.[i] + t.Store.ParamCnt.[i] + t.Store.RetTy.[i] + t.Store.Flags.[i] + t.Store.Aux.[i] + t.Store.ExternCt.[i] + t.Store.MutualGrp.[i] + t.Store.OpenSnap.[i] + t.Store.MemConstr.[i]
+        i <- i + 1
+    sum
+
+let main () : int = 0

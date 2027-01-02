@@ -726,9 +726,6 @@ let actorsPreludeFile () : string = "Actors.clef"
 /// File name of the reactor standard prelude inside the `Clef.Core` directory.
 let reactorsPreludeFile () : string = "Reactors.clef"
 
-/// Prepends `Clef.Core/<fileName>` when the source names prelude module `Clef.Core.<modLeaf>` in code (ignoring
-/// comments and string literals) and does not itself define it. The module-name probes are assembled at runtime so
-/// this loader's own source never matches them.
 /// True iff the source names prelude module `Clef.Core.<modLeaf>` in code (ignoring comments and string literals) and
 /// does not itself define it.
 let namesCoreModule (modLeaf: string) (buf: int array) (st: int array) : bool =
@@ -736,29 +733,35 @@ let namesCoreModule (modLeaf: string) (buf: int array) (st: int array) : bool =
     let modName = String.concat2 "Clef.Core." modLeaf
     curLen > 0 && curLen <= buf.Length && bufContainsCodeAsciiLit buf curLen modName true && not (bufDeclaresModule buf curLen modName)
 
+let prependCoreFile (fileName: string) (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
+    let lenOut : int array = Array.zeroCreate 1
+    let diskBytes = readClefCoreFile fileName lenOut
+    if lenOut.[0] <= 0 then buf
+    else
+        let label = hostJoinPathPreserve (hostResolveClefCoreDir ()) fileName
+        prependSourceSlice buf diskBytes true "" lenOut.[0] label filePaths fileSpans st
+
 let maybePrependCoreModule (modLeaf: string) (fileName: string) (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
-    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
-    if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
-    elif namesCoreModule modLeaf buf st then
-        let lenOut : int array = Array.zeroCreate 1
-        let diskBytes = readClefCoreFile fileName lenOut
-        if lenOut.[0] <= 0 then buf
-        else
-            let label = hostJoinPathPreserve (hostResolveClefCoreDir ()) fileName
-            prependSourceSlice buf diskBytes true "" lenOut.[0] label filePaths fileSpans st
+    if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && namesCoreModule modLeaf buf st then
+        prependCoreFile fileName buf filePaths fileSpans st
     else buf
 
-/// Prepends `Clef.Core/Actors.clef` when the source names the actor prelude module and does not itself define it.
+/// Actor deadlines use `Clef.SI.ms`. Keep the same source order as Clef.Core.fidproj when loading Actors alone.
+/// @spec-rule: rule.module.strict-file-order@0160, rule.measure.name-defined@0127
 let maybePrependActorsStdlib (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
-    maybePrependCoreModule "Actors" (actorsPreludeFile ()) buf filePaths fileSpans st
+    let originalLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let withActors = maybePrependCoreModule "Actors" (actorsPreludeFile ()) buf filePaths fileSpans st
+    if st.[(stSlotIdx StateSlot.SrcLen)] > originalLen && not (bufDeclaresModule buf originalLen "Clef.SI") then
+        prependCoreFile "SI.clef" withActors filePaths fileSpans st
+    else withActors
 
 /// Prepends `Clef.Core/Reactors.clef` when the source names the reactor prelude module and does not itself define it.
 let maybePrependReactorsStdlib (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
     maybePrependCoreModule "Reactors" (reactorsPreludeFile ()) buf filePaths fileSpans st
 
 /// Applies every standard-prelude auto-prepend in slice order: SoA, then the Wave 4A-4D preludes, then reactors,
-/// then actors. Each prepend lands at offset 0, so the reserved-attribute preludes (actors, reactors) form one
-/// contiguous prefix at slots 0-1 (see `corePreludeSliceLimit`). `Wave4DPrelude.clef` declares the same modules
+/// then actors and their SI dependency. Each prepend lands at offset 0, so the core files form one
+/// contiguous prefix (see `corePreludeSliceLimit`). `Wave4DPrelude.clef` declares the same modules
 /// (`Actor`, `DCont`, `ReplyToken`, `Prospero`, `PlatformAsync`, `Pat`, `Reactor`, `Incremental`) as
 /// `Clef.Core.Actors` and `Clef.Core.Reactors`, so it is not prepended to a source that names either of those
 /// modules; prepending both declares each of those names twice (CCS0037).

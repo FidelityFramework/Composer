@@ -1,0 +1,10 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Rows = { Used: int; Keys: int array; Data: int array }
+    invariant (0 <= Used && Used <= Keys.Length && Data.Length = Keys.Length)
+
+let invalid () : Rows =
+    { Used = 1; Keys = Array.zeroCreate 2; Data = Array.zeroCreate 1 }
+
+let main () : int = 0

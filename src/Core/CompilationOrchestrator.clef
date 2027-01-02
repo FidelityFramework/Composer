@@ -261,7 +261,7 @@ let writeCompileDossier (dossierPath: string) (inPath: string) (src: int array) 
     if dossierPath.Length > 0 then
         let pkgMeta : string array = Array.zeroCreate 2
         extractPackageNameVersion inPath pkgMeta
-        let dBufCap = dossierRecommendedBufSize phgHdr st src.Length
+        let dBufCap = dossierRecommendedBufSize phgHdr sym src.Length
         let dBuf : int array = Array.zeroCreate dBufCap
         let dLen = dossierEmitJson pkgMeta.[0] pkgMeta.[1] src tok ast ex sym st phgHdr phgObs phgCts ccPool stats ifaceDigest dBuf
         let dDir = dirOfPath (normalizePath dossierPath)
@@ -380,15 +380,15 @@ let literal SHARD_BIND_STRIDE = 6
 /// bytes are compared in full. Dense obligation numbers have meaning only
 /// within the same ordered set of typed sites and their storage effects.
 /// @spec-rule: rule.saturation.identity@0239, rule.saturation.revision@0239
-let shardProofInput (opts: FrontendPipelineOptions) (src: int array) (ast: AstSoA) (st: int array) (obs: PhgObsSoA) (count: int) : PhgProofInput =
+let shardProofInput (opts: FrontendPipelineOptions) (src: int array) (ast: AstSoA) (sym: SymStore) (st: int array) (obs: PhgObsSoA) (count: int) : PhgProofInput =
     let inputs = phgProofInputs 1
     phgInputWord inputs 0 opts.TargetPlat
     phgInputWord inputs 0 opts.CapMode
     phgInputWord inputs 0 opts.ContractMode
     phgInputWord inputs 0 opts.CorePreludeLimit
     phgInputWord inputs 0 opts.FoldMask
-    phgInputWord inputs 0 st.[stSlotIdx StateSlot.AstCnt]
-    phgInputWord inputs 0 st.[stSlotIdx StateSlot.FnCnt]
+    phgInputWord inputs 0 (astStatedCount ast)
+    phgInputWord inputs 0 sym.Core.Fn.Used.[0]
     phgInputBytes inputs 0 src 0 st.[stSlotIdx StateSlot.SrcLen]
     phgInputWord inputs 0 count
     let mutable i = 0
@@ -756,7 +756,7 @@ let writeShardResultFile
             fi <- fi + 1
         let ceRaw = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCnt)]
         let ceLim = if ceRaw < 0 then 0 elif ceRaw > ccPool.Conditions.[0].Edges.CallerFi.Length then ccPool.Conditions.[0].Edges.CallerFi.Length else ceRaw
-        let diagRaw = st.[(stSlotIdx StateSlot.DiagCnt)]
+        let diagRaw = sym.Ext.Diag.Used
         let diagLim = if diagRaw < 0 then 0 elif diagRaw > sym.Ext.Diag.Off.Length then sym.Ext.Diag.Off.Length else diagRaw
         let hcLim = if fnCnt <= 0 then 0 elif fnCnt > fnHasCheck.Length then fnHasCheck.Length else fnCnt
         let mutable hcCnt = 0
@@ -1091,7 +1091,7 @@ let mergeShardResultFile
     let words = readFileI64Words path wCntOut
     let wCnt = wCntOut.[0]
     let layout : int array = Array.zeroCreate 4
-    if words.Length < SHARD_RESULT_HDR_WORDS || not (shardRowsValid words wCnt idx workers input obCount st.[stSlotIdx StateSlot.AstCnt] st.[stSlotIdx StateSlot.FnCnt] ast ex sym layout) then false
+    if words.Length < SHARD_RESULT_HDR_WORDS || not (shardRowsValid words wCnt idx workers input obCount (astStatedCount ast) sym.Core.Fn.Used.[0] ast ex sym layout) then false
     else
         let obBindOff = layout.[0]
         let ctBindOff = layout.[1]
@@ -1390,15 +1390,14 @@ let mergeShardResultFile
                         ei <- ei + 1
                     let mutable di = 0
                     while di < diagLim && pos >= 0 && pos <= words.Length - 4 && pos <= payloadEnd - 4 do
-                        let curD = st.[(stSlotIdx StateSlot.DiagCnt)]
+                        let curD = sym.Ext.Diag.Used
                         if curD >= 0 then
-                            symEnsureDiagCap sym (curD + 1)
-                            let _sDiag = sym.Ext.Diag
+                            let _sDiag = symEnsureDiagCap sym (curD + 1)
                             _sDiag.Off.[curD] <- words.[pos + 0]
                             _sDiag.Len.[curD] <- words.[pos + 1]
                             _sDiag.CodeId.[curD] <- words.[pos + 2]
                             _sDiag.Aux.[curD] <- words.[pos + 3]
-                            st.[(stSlotIdx StateSlot.DiagCnt)] <- curD + 1
+                            sym.Ext.Diag.Used <- curD + 1
                         pos <- pos + 4
                         di <- di + 1
                     let mutable hi = 0
@@ -1615,7 +1614,7 @@ let applyCExportBareManifest
             errMsg <- ".fbare export descriptor contains invalid or excessive function count"
         let _sFn = sym.Core.Fn
         let _sMod = sym.Core.Mod
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = sym.Core.Fn.Used.[0]
         let skipBits = (int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.JsExtern) ||| (int FnFlag.JsBridge)
         let extRelCap = if ec > 0 && ec <= 65536 then ec else 1
         let extRelRefsIdx : int array = Array.zeroCreate extRelCap
@@ -1891,7 +1890,7 @@ let astMutClamp (n: int) (cap: int) : int =
 /// extra-node count (`ExCnt`), and mutable SymStore type/flag columns. Performs zero writes to compiler state.
 let astMutSnapshotCapture (ast: AstSoA) (sym: SymStore) (st: int array) : AstMutationSnapshot =
     require (st.Length >= 64)
-    let rawAst = st.[stSlotIdx StateSlot.AstCnt]
+    let rawAst = (astStatedCount ast)
     let rawEx = st.[stSlotIdx StateSlot.ExCnt]
     let n0 = astMutClamp rawAst ast.Kind.Length
     let n1 = astMutClamp n0 ast.F1.Length
@@ -1925,7 +1924,7 @@ let astMutSnapshotCapture (ast: AstSoA) (sym: SymStore) (st: int array) : AstMut
         auxArr.[i] <- ast.Aux.[i]
         extArr.[i] <- ast.Extent.[i]
         i <- i + 1
-    let fnN = astMutClamp (astMutClamp st.[stSlotIdx StateSlot.FnCnt] sym.Core.Fn.RetTy.Length) sym.Core.Fn.Flags.Length
+    let fnN = astMutClamp (astMutClamp sym.Core.Fn.Used.[0] sym.Core.Fn.RetTy.Length) sym.Core.Fn.Flags.Length
     let fnRet : int array = Array.zeroCreate fnN
     let fnFlg : int array = Array.zeroCreate fnN
     i <- 0
@@ -1935,7 +1934,7 @@ let astMutSnapshotCapture (ast: AstSoA) (sym: SymStore) (st: int array) : AstMut
         fnRet.[i] <- sym.Core.Fn.RetTy.[i]
         fnFlg.[i] <- sym.Core.Fn.Flags.[i]
         i <- i + 1
-    let fsN = astMutClamp st.[stSlotIdx StateSlot.FnSigCnt] sym.Core.FnSig.Flags.Length
+    let fsN = astMutClamp sym.Core.FnSig.Used sym.Core.FnSig.Flags.Length
     let fsFlg : int array = Array.zeroCreate fsN
     i <- 0
     while i < fsN do
@@ -1943,7 +1942,7 @@ let astMutSnapshotCapture (ast: AstSoA) (sym: SymStore) (st: int array) : AstMut
         decreases (fsN - i)
         fsFlg.[i] <- sym.Core.FnSig.Flags.[i]
         i <- i + 1
-    let rfN = astMutClamp st.[stSlotIdx StateSlot.RecFldCnt] sym.Core.RecFld.Ty.Length
+    let rfN = astMutClamp sym.Core.RecFld.Used sym.Core.RecFld.Ty.Length
     let rfTy : int array = Array.zeroCreate rfN
     i <- 0
     while i < rfN do
@@ -2276,14 +2275,16 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         // lexer diagnostics and counters before repeating the identical scan.
         let initial : int array = Array.zeroCreate st.Length
         Array.blit st 0 initial 0 st.Length
+        let initialDiag = sym.Ext.Diag.Used
         lexAll src tok st
-        if initialTokens < tokCap && st.[stSlotIdx StateSlot.TokCnt] >= tok.Kind.Length then
+        if initialTokens < tokCap && tok.Count.[0] >= tok.Kind.Length then
             Array.blit initial 0 st 0 st.Length
+            sym.Ext.Diag.Used <- initialDiag
             tok <- tokenSoaCreate tokCap
             lexAll src tok st
     // Dense expressions can allocate one row per token even without
     // whitespace. Retain the workspace for synthesized verification nodes.
-    let tokens = st.[stSlotIdx StateSlot.TokCnt]
+    let tokens = tok.Count.[0]
     let ast = astSoaCreate (max astCap (tokens + aBase))
     let tLex = if opts.ShowTimings then nowMs () else 0
     let eLex = st.[(stSlotIdx StateSlot.ErrCnt)]
@@ -2291,7 +2292,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         parseFileWithSpans true fileSpans opts.TrustedRt fileCnt src tok ast ex stk st
     else
         parseFileWithSpansCoreSlice opts.CorePreludeLimit fileSpans opts.TrustedRt fileCnt src tok ast ex stk st
-    let astCntAfterParse = st.[stSlotIdx StateSlot.AstCnt]
+    let astCntAfterParse = (astStatedCount ast)
     let exCntAfterParse = st.[stSlotIdx StateSlot.ExCnt]
     let tParse = if opts.ShowTimings then nowMs () else 0
     let eParse = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex
@@ -2305,7 +2306,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     checkFile src tok ast ex sym strBuf st
     let mutable mutSnap =
         if opts.AuditAstMutations then
-            let curAst = st.[stSlotIdx StateSlot.AstCnt]
+            let curAst = (astStatedCount ast)
             let curEx = st.[stSlotIdx StateSlot.ExCnt]
             let pb : int array = Array.zeroCreate 256
             let pp : int array = Array.zeroCreate 1
@@ -2405,7 +2406,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         if opts.AuditAstMutations then
             mutSnap <- astMutSnapshotDiff "preparePhgAst" mutSnap ast sym st
         phgFreezeStated verifyFreezeNow ast ex sym st
-        let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
+        let phgN = (astStatedCount ast) + 1
         let obsMin = 4096
         let ctsMin = 2048
         let obsCap = if phgN > obsMin then phgN else obsMin
@@ -2458,20 +2459,20 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
             if opts.NoCache && fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] = 0 then
                 fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- -1
             if opts.VerifyShardPath.Length > 0 && opts.ShardCnt > 1 && opts.ShardIdx > 0 then
-                let fnCntSh = st.[(stSlotIdx StateSlot.FnCnt)]
+                let fnCntSh = sym.Core.Fn.Used.[0]
                 let fnHasCheckSh : int array = Array.zeroCreate (if fnCntSh > 0 then fnCntSh else 1)
                 let obCntBeforeSh = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
-                let shardInput = shardProofInput opts src ast st phgObs obCntBeforeSh
+                let shardInput = shardProofInput opts src ast sym st phgObs obCntBeforeSh
                 let okV = mergeShardResultFile opts.VerifyShardPath opts.ShardIdx opts.ShardCnt shardInput obCntBeforeSh ast ex sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
                 if not okV then
                     sym.Journal.State.[7] <- 1
                     Console.ewriteln "clef compile: shard verification rejected (fail-closed)"
                     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             elif opts.ShardCnt > 1 then
-                let fnCntSh = st.[(stSlotIdx StateSlot.FnCnt)]
+                let fnCntSh = sym.Core.Fn.Used.[0]
                 let fnHasCheckSh : int array = Array.zeroCreate (if fnCntSh > 0 then fnCntSh else 1)
                 let obCntBeforeSh = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
-                let shardInput = shardProofInput opts src ast st phgObs obCntBeforeSh
+                let shardInput = shardProofInput opts src ast sym st phgObs obCntBeforeSh
                 let obPreCap = if opts.ShardIdx > 0 && obCntBeforeSh > 0 then (if obCntBeforeSh <= phgObs.Status.Length then obCntBeforeSh else phgObs.Status.Length) else 0
                 let obStatusBeforeSh : int array = Array.zeroCreate obPreCap
                 let mutable osbi = 0
@@ -2691,7 +2692,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                 if hasForm then
                     let tPm0 = nowMs ()
                     if form.Counts.Length = FC_COUNTS_LEN && form.TargetInfo.Length = FT_TARGET_LEN && form.FrontChecksMask.Length = 1 && form.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 then
-                        let astLimU = if st.[stSlotIdx StateSlot.AstCnt] < ast.Kind.Length then st.[stSlotIdx StateSlot.AstCnt] else ast.Kind.Length
+                        let astLimU = if (astStatedCount ast) < ast.Kind.Length then (astStatedCount ast) else ast.Kind.Length
                         let mutable userMinSite = 0
                         if opts.CorePreludeLimit > 0 then
                             let mutable ui = 0

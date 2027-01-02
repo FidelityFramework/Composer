@@ -1,0 +1,7 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Rows = { Count: int array; Data: int array }
+    invariant (Count.Length = 1 && Count.[0] <= Data.Length)
+
+let main () : int = 0

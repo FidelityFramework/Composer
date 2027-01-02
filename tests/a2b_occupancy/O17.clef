@@ -1,0 +1,28 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Store =
+    { Key: int array
+      Payload: int array
+      Count: int array }
+    invariant (Count.Length = 1)
+
+let append (s: Store) (key: int) (payload: int) : bool =
+    let i = s.Count.[0]
+    if i < 0 || i >= s.Key.Length then false
+    elif i >= s.Payload.Length then false
+    else
+        s.Key.[i] <- key
+        s.Payload.[i] <- payload
+        s.Count.[0] <- i + 1
+        true
+
+let main () : int =
+    let s : Store =
+        { Key = Array.zeroCreate 2
+          Payload = Array.zeroCreate 1
+          Count = Array.zeroCreate 1 }
+    if not (append s 11 12) then 1
+    elif append s 21 22 then 2
+    elif s.Count.[0] <> 1 || s.Key.[0] <> 11 || s.Payload.[0] <> 12 || s.Key.[1] <> 0 then 3
+    else 0

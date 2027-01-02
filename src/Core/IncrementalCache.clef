@@ -343,10 +343,10 @@ let tryLoadFileTokCache (src: int array) (path: string) (compilerHash: int) (fil
     elif phg4ReadI64LE buf 8 <> compilerHash || phg4ReadI64LE buf 16 <> fileHash then false
     else
         let cnt = phg4ReadI64LE buf 24
-        let curTok = st.[(stSlotIdx StateSlot.TokCnt)]
+        let curTok = tok.Count.[0]
         if cnt < 0 || cnt > (len - 40) / 32 || CLEF_TOK_HDR_BYTES + cnt * 32 + 8 + (fEnd - fStart) <> len then false
         elif not (cacheBytesEqual buf (CLEF_TOK_HDR_BYTES + cnt * 32 + 8) src fStart (fEnd - fStart)) then false
-        elif curTok < 0 || curTok + cnt + 1 > tok.Kind.Length || curTok + cnt + 1 > tok.Start.Length || curTok + cnt + 1 > tok.Len.Length || curTok + cnt + 1 > tok.Meta.Length then false
+        elif curTok < 0 || curTok >= tok.Kind.Length || cnt > tok.Kind.Length - curTok - 1 then false
         else
             let cksumOff = CLEF_TOK_HDR_BYTES + cnt * 32
             if phg4Fnv1a64 buf 0 cksumOff <> phg4ReadI64LE buf cksumOff then false
@@ -369,10 +369,12 @@ let tryLoadFileTokCache (src: int array) (path: string) (compilerHash: int) (fil
                         tok.Start.[dst] <- sourceOffset (fStart + relStart)
                         tok.Len.[dst] <- sourceOffset tLen
                         tok.Meta.[dst] <- { LineStart = ((rawMeta >>> TOK_LINESTART_SHIFT) &&& 1) <> 0; Col = rawMeta &&& TOK_COL_MASK }
+                        tok.Binder.[dst] <- 0
+                        tok.Shadowed.[dst] <- 0
                     k <- k + 1
                 if not valid then false
                 else
-                    st.[(stSlotIdx StateSlot.TokCnt)] <- curTok + cnt
+                    tok.Count.[0] <- curTok + cnt
                     true
 
 let lexWithFileCache (src: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (cacheDir: string) (compilerHash: int) (noCache: bool) (tok: TokenSoA) (st: int array) : unit =
@@ -386,7 +388,7 @@ let lexWithFileCache (src: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (c
         lexAll src tok st
     else
         ensureDirRecursive cacheDir
-        st.[(stSlotIdx StateSlot.TokCnt)] <- 0
+        tok.Count.[0] <- 0
         let mutable cursor = 0
         let mutable fi = 0
         while fi < fileCnt do
@@ -402,10 +404,10 @@ let lexWithFileCache (src: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (c
                 let keyHash = ((fileHash ^^^ (compilerHash * 1099511628211)) ^^^ (fLen * 31)) * 1099511628211
                 let tokPath = joinNormPath cacheDir (String.concat2 "tok_" (String.concat2 (phgHex64 keyHash) ".tok"))
                 if not (tryLoadFileTokCache src tokPath compilerHash fileHash fStart fEnd tok st) then
-                    let beforeTok = st.[(stSlotIdx StateSlot.TokCnt)]
+                    let beforeTok = tok.Count.[0]
                     let beforeErr = st.[(stSlotIdx StateSlot.ErrCnt)]
                     lexRange src fStart fEnd tok st
-                    let afterTok = st.[(stSlotIdx StateSlot.TokCnt)]
+                    let afterTok = tok.Count.[0]
                     if st.[(stSlotIdx StateSlot.ErrCnt)] = beforeErr && beforeTok >= 0 && afterTok >= beforeTok && afterTok <= tok.Kind.Length && afterTok <= tok.Start.Length && afterTok <= tok.Len.Length && afterTok <= tok.Meta.Length then
                         saveFileTokCache src fEnd tokPath compilerHash fileHash fStart tok beforeTok afterTok
                 cursor <- fEnd

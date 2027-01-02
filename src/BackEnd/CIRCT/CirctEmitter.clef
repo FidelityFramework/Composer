@@ -369,7 +369,7 @@ let emitFpgaFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSo
     else
         emitStr out st "module {\n"
         // RFC 0007 §5.2: Emit independent `seq.firmem` BRAM banks per column for settled Tier-2 (`DisjointColumns`) SoA structs!
-        let recCntF = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recCntF = sym.Core.Rec.Used
         let recLimF = if recCntF <= 0 then 0 elif recCntF > sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.Length else recCntF
         let mutable rfi = 0
         while rfi < recLimF do
@@ -395,7 +395,7 @@ let emitFpgaFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSo
                 emitStr out st "    %c1 = hw.constant 1 : i1\n"
                 emitStr out st "    hw.output %c1 : i1\n  }\n"
             rfi <- rfi + 1
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = sym.Core.Fn.Used.[0]
         let mutable fi = 0
         while fi < fnCnt do
             let fo = fi

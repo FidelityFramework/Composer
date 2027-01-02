@@ -142,7 +142,7 @@ let emitGpuFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA
     else
         emitStr out st "module attributes {gpu.container_module} {\n"
         emitStr out st "  gpu.module @clef_kernels {\n"
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let fnCnt = sym.Core.Fn.Used.[0]
         let mutable fi = 0
         while fi < fnCnt do
             let fo = fi

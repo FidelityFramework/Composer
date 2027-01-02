@@ -1,0 +1,45 @@
+module LiveOwners
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgScopeDelta
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let sym = symStoreCreate 0
+    let st : int array = Array.zeroCreate 64
+    let mutable good = true
+    let mutable i = 0
+    while i < 257 do
+        if reserveFnSlot (i + 5) 3 sym st <> i then good <- false
+        symSigElemSetEntry sym i i 0 0 0 i
+        i <- i + 1
+    let copy = symStoreClone sym
+    symStoreReset sym
+    if sym.Core.Fn.Used.[0] <> 0 || sym.SigElems.Count.[0] <> 0 then good <- false
+    if copy.Core.Fn.Used.[0] <> 257 || copy.SigElems.Count.[0] <> 257 || symSigNode1 copy 256 <> 256 then good <- false
+    if reserveFnSlot 99 1 sym st <> 0 then good <- false
+    if copy.Core.Fn.NameOff.[0] <> 5 || copy.Core.Fn.NameOff.[256] <> 261 || copy.Core.Fn.DeclNode.[256] <> -1 then good <- false
+    symSigElemResetTo copy 17
+    if symSigElemCount copy <> 17 then good <- false
+    let ast = astSoaCreate 2
+    let ex : int array = Array.zeroCreate 4
+    let digest : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+    let n = allocAst ast st (int NodeKind.Var) 0 0 0 0 0
+    phgFreezeStated true ast ex sym st
+    let x = astAllocWorkRow ast st (int NodeKind.Var) 0 0 0 0 0
+    if n <> 0 || x <> 1 || astStatedCount ast <> 1 || astCurAstCnt ast st <> 2 then good <- false
+    if not (phgVerifyFreezeDigest ast ex sym st digest) then good <- false
+    ast.F3.[0] <- nodeIndex 37
+    if phgVerifyFreezeDigest ast ex sym st digest then good <- false
+    ast.F3.[0] <- nodeIndex 0
+    ast.Work.[0].State.[AST_WORK_FROZEN_AST_CNT] <- 2
+    if phgVerifyFreezeDigest ast ex sym st digest then good <- false
+    ast.Work.[0].State.[AST_WORK_FROZEN_AST_CNT] <- 1
+    astUnfreezeForSuffix ast 1
+    if astStatedCount ast <> 1 then good <- false
+    if good then 0 else 1

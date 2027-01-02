@@ -726,7 +726,7 @@ let dumpPendingArrBounds
     let obTotRaw = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
     let obLim0 = if obTotRaw < 0 then 0 elif obTotRaw <= phgObs.Status.Length then obTotRaw else phgObs.Status.Length
     let obLim = if obLim0 <= phgObs.Site.Length && obLim0 <= phgObs.Kind.Length then obLim0 else 0
-    let fnCntRaw = st.[stSlotIdx StateSlot.FnCnt]
+    let fnCntRaw = sym.Core.Fn.Used.[0]
     let fnCnt = if fnCntRaw <= 0 then 0 elif fnCntRaw <= sym.Core.Fn.DeclNode.Length then fnCntRaw else sym.Core.Fn.DeclNode.Length
     let effFileCnt = if fileCnt > 0 then fileCnt else 1
     let fileCounts : int array = Array.zeroCreate effFileCnt
@@ -1877,7 +1877,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         Console.ewriteln "error[CCS8488] [KernelProofRejected]: --emit-rocq refused (compilation errors, violated obligations, saturation, or non-proved contracts present)"
                         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
-                    let reported = st.[stSlotIdx StateSlot.ErrCnt] + st.[stSlotIdx StateSlot.DiagCnt]
+                    let reported = st.[stSlotIdx StateSlot.ErrCnt] + sym.Ext.Diag.Used
                     let diagSpace = if reported >= 256 && reported <= DIAG_MAX_ROWS then reported else 256
                     let diags = diagTableSoaCreate diagSpace
                     let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags diagSpace
@@ -1938,7 +1938,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 elif checkOnly then
                     let diags = diagTableSoaCreate 256
                     let dCnt =
-                        if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 then diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
+                        if sym.Ext.Diag.Used > 0 then diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
                         else 0
                     let warnCnt = if dCnt > 0 then diagCountWarnings diags dCnt else 0
                     let warnFail = effWarnAsErr && warnCnt > 0
@@ -2001,7 +2001,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     if warnFail then 1 else 0
                 else
                     let mutable warnFailBuild = false
-                    if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 then
+                    if sym.Ext.Diag.Used > 0 then
                         let diags = diagTableSoaCreate 256
                         let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
                         let warnCnt = if dCnt > 0 then diagCountWarnings diags dCnt else 0
@@ -2146,7 +2146,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     if (verifyFreeze || auditAstMutations) && finalRc = 0 then
                         if not (verifyFreezeBarrier "backend-emit" ast ex sym fe.Form fe.HasForm st) then
                             finalRc <- 1
-                    if finalRc = 0 && not noCache && not emergencySkipProofs && linkMode = 0 && exportBarePath.Length = 0 && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
+                    if finalRc = 0 && not noCache && not emergencySkipProofs && linkMode = 0 && exportBarePath.Length = 0 && sym.Ext.Diag.Used = 0 then
                         saveCompileCache input cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
                     ccPoolStoreRelease ccPool
                     finalRc
@@ -2930,8 +2930,8 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                 if htmlOut.Length > 0 then
                     let hLen = docEmitHtml pkgName pkgVer src srcLen tok ast ex sym st phgHdr phgCts outBuf
                     if writeFileBytes htmlOut outBuf hLen <> 0 then rc <- 1
-                if denyWarnings && (lintOut.[0] > 0 || st.[(stSlotIdx StateSlot.DiagCnt)] > 0) then
-                    Console.ewriteln (String.concat2 "clef doc: failed under --deny-warnings (" (String.concat2 (Format.int (lintOut.[0] + st.[(stSlotIdx StateSlot.DiagCnt)])) " warning(s))"))
+                if denyWarnings && (lintOut.[0] > 0 || sym.Ext.Diag.Used > 0) then
+                    Console.ewriteln (String.concat2 "clef doc: failed under --deny-warnings (" (String.concat2 (Format.int (lintOut.[0] + sym.Ext.Diag.Used)) " warning(s))"))
                     1
                 else rc
 

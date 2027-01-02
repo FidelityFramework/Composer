@@ -78,7 +78,7 @@ let lowerToWasm (buf: int array) (len: int) (path: string) (prefix: string) (src
     ensure (fun rc -> rc = 0 || rc = 1)
     let ll = String.concat2 prefix ".ll"
     let bc = String.concat2 prefix ".bc"
-    let count = st.[stSlotIdx StateSlot.FnCnt]
+    let count = sym.Core.Fn.Used.[0]
     if count < 0 || count > sym.Core.Fn.Flags.Length || not (wasmReady ()) then
         Console.ewriteln "clef: inconsistent wasm32 platform or function table"
         1
@@ -736,7 +736,7 @@ let compileAndLinkMultiFileCgus
     let cpuBytes = String.toBytes effCpu
     let cpuHash = phg4Fnv1a64 cpuBytes 0 cpuBytes.Length
     let maxCgus = fileCnt + 33
-    let fnCntNow = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCntNow = sym.Core.Fn.Used.[0]
     let fnCap = if fnCntNow > 0 then fnCntNow else 1
     let fnCgu : int array = Array.zeroCreate fnCap
     let cguOwnedCnt : int array = Array.zeroCreate maxCgus
@@ -747,10 +747,10 @@ let compileAndLinkMultiFileCgus
     assignFnCgus tok ast ex sym st fileSpans fileCnt fnCgu cguOwnedCnt cguHead cguNext externFns externCntOut
     let externCnt = if externCntOut.[0] >= 0 then externCntOut.[0] else 0
     let rtCgu = if externCntOut.[1] >= 0 && externCntOut.[1] < maxCgus then externCntOut.[1] else fileCnt
-    let strCntNow = st.[(stSlotIdx StateSlot.StrCnt)]
+    let strCntNow = sym.Core.Str.Used
     let mpCntRaw = sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT]
     let mpCapNow = if mpCntRaw > 0 then mpCntRaw else 1
-    let sigCntNow = st.[(stSlotIdx StateSlot.FnSigCnt)]
+    let sigCntNow = sym.Core.FnSig.Used
     let usedStr : int array = Array.zeroCreate (if strCntNow > 0 then strCntNow else 1)
     let usedLut : int array = Array.zeroCreate mpCapNow
     let usedFn : int array = Array.zeroCreate fnCap

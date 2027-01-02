@@ -1,0 +1,32 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Nodes =
+    { Kind: int array
+      Child: int array
+      Owner: int array
+      Work: int array }
+    invariant (Work.Length = 1 && Kind.Length = Child.Length && Kind.Length = Owner.Length)
+
+let append (a: Nodes) (k: int) (child: int) : int =
+    let i = a.Work.[0]
+    if i >= 0 && i < a.Kind.Length then
+        a.Kind.[i] <- k
+        a.Child.[i] <- child
+        a.Owner.[i] <- -1
+        a.Work.[0] <- i + 1
+        i
+    else -1
+
+let main () : int =
+    let a : Nodes =
+        { Kind = Array.zeroCreate 2
+          Child = Array.zeroCreate 2
+          Owner = Array.zeroCreate 2
+          Work = Array.zeroCreate 1 }
+    let first = append a 3 (-1)
+    let last = append a 4 first
+    if first <> 0 || last <> a.Kind.Length - 1 || a.Work.[0] <> 2 then 1
+    elif append a 5 last <> -1 || a.Work.[0] <> 2 then 2
+    elif a.Kind.[1] <> 4 || a.Child.[1] <> first || a.Owner.[1] <> -1 || a.Kind.[0] <> 3 then 3
+    else 0

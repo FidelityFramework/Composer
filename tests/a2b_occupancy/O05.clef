@@ -1,0 +1,12 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Records = { Used: int; Keys: int array; Data: int array }
+    invariant (0 <= Used && Used <= Keys.Length && Data.Length = Keys.Length)
+type Unions = { Size: int; Keys: int array; Data: int array }
+    invariant (0 <= Size && Size <= Keys.Length && Data.Length = Keys.Length)
+
+let read (a: Records) (b: Unions) (i: int) : int =
+    if 0 <= i && i < a.Used && i <= b.Size - 1 then a.Data.[i] + b.Data.[i] else 0
+
+let main () : int = 0

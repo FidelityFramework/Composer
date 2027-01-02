@@ -1,0 +1,34 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Store =
+    { Data: int array
+      Count: int array }
+    invariant (Count.Length = 1)
+
+let append (s: Store) (value: int) : bool =
+    let i = s.Count.[0]
+    if i < 0 || i >= s.Data.Length then false
+    else
+        s.Data.[i] <- value
+        s.Count.[0] <- i + 1
+        true
+
+let clone (src: Store) : Store =
+    ensure fun r -> r.Data.Length = src.Data.Length
+    let dst : Store = { Data = Array.zeroCreate src.Data.Length; Count = Array.zeroCreate 1 }
+    Array.blit src.Data 0 dst.Data 0 src.Data.Length
+    dst.Count.[0] <- src.Count.[0]
+    dst
+
+let main () : int =
+    let s : Store = { Data = Array.zeroCreate 2; Count = Array.zeroCreate 1 }
+    if not (append s 17) then 1
+    else
+        let checkpoint = clone s
+        if not (append s 23) || checkpoint.Count.[0] <> 1 || checkpoint.Data.[1] <> 0 then 2
+        else
+            s.Count.[0] <- 0
+            if not (append s 29) || checkpoint.Count.[0] <> 1 || checkpoint.Data.[0] <> 17 then 3
+            elif not (append checkpoint 31) || s.Count.[0] <> 1 || s.Data.[1] <> 23 then 4
+            else 0
