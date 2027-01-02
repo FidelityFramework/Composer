@@ -61,7 +61,7 @@ let cpakCliPackProject (projPath: string) (archOut: int array) (metaOut: string 
                 else
                     let dSt : int array = Array.zeroCreate 64
                     let dBuf = readFileBytes dossPath dSt
-                    let dossStr = if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && dSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then bufToString dBuf dSt.[(stSlotIdx StateSlot.SrcLen)] else ""
+                    let dossStr = if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && dBuf.Length > 0 then bufToString dBuf dBuf.Length else ""
                     let _ = c_unlink dossPath
                     match cpakVerifyDossier dossStr with
                     | Error reason ->
@@ -74,10 +74,10 @@ let cpakCliPackProject (projPath: string) (archOut: int array) (metaOut: string 
                         let _ = runExec selfExe dArgs "" "" true
                         let djSt : int array = Array.zeroCreate 64
                         let djBuf = readFileBytes docPath djSt
-                        let docsStr = if djSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && djSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then bufToString djBuf djSt.[(stSlotIdx StateSlot.SrcLen)] else "{\"schema\":\"clef.doc.v1\",\"modules\":[]}"
+                        let docsStr = if djSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && djBuf.Length > 0 then bufToString djBuf djBuf.Length else "{\"schema\":\"clef.doc.v1\",\"modules\":[]}"
                         let lSt : int array = Array.zeroCreate 64
                         let lBuf = readFileBytes llmsPath lSt
-                        let llmsStr = if lSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && lSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then bufToString lBuf lSt.[(stSlotIdx StateSlot.SrcLen)] else ""
+                        let llmsStr = if lSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && lBuf.Length > 0 then bufToString lBuf lBuf.Length else ""
                         let _ = c_unlink docPath
                         let _ = c_unlink llmsPath
                         // 3. Collect `.fidproj` + `[build] sources` relative paths
@@ -122,7 +122,7 @@ let cpakCliPackProject (projPath: string) (archOut: int array) (metaOut: string 
                                         Console.ewriteln (String.concat2 "clef pack: failed to read source file: " fullP)
                                         ok <- false
                                     else
-                                        ok <- cpakArchiveEmitEntry archOut pos rel fb fst.[(stSlotIdx StateSlot.SrcLen)]
+                                        ok <- cpakArchiveEmitEntry archOut pos rel fb fb.Length
                                     fi <- fi + 1
                                 if ok then
                                     let db = String.toBytes dossStr
@@ -269,7 +269,7 @@ let cmdPublish (argv: string array) (startIdx: int) : int =
                 let rc = runExec curl args "" respPath true
                 let rSt : int array = Array.zeroCreate 64
                 let rBuf = readFileBytes respPath rSt
-                let rStr = if rSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && rSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then bufToString rBuf rSt.[(stSlotIdx StateSlot.SrcLen)] else ""
+                let rStr = if rSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && rBuf.Length > 0 then bufToString rBuf rBuf.Length else ""
                 let _ = c_unlink bodyPath
                 let _ = c_unlink respPath
                 if rc = 0 && (strContains rStr "HTTP_STATUS:200" || strContains rStr "HTTP_STATUS:201") then
@@ -308,7 +308,7 @@ let cmdSearch (argv: string array) (startIdx: int) : int =
         let jNodes = jsonNodeSoaCreate 8192
         let jTp : int array = Array.zeroCreate 32768
         let jMeta : int array = Array.zeroCreate 16
-        let root = jsonParseBytes rBuf rSt.[(stSlotIdx StateSlot.SrcLen)] jNodes jTp jMeta
+        let root = jsonParseBytes rBuf rBuf.Length jNodes jTp jMeta
         let arr = if root >= 0 then jsonProp jNodes jTp root "packages" else -1
         let cnt = if arr >= 0 then jsonCount jNodes arr else 0
         if cnt = 0 then
@@ -375,7 +375,7 @@ let cmdAdd (argv: string array) (startIdx: int) : int =
                     let jNodes = jsonNodeSoaCreate 4096
                     let jTp : int array = Array.zeroCreate 16384
                     let jMeta : int array = Array.zeroCreate 16
-                    let root = jsonParseBytes iBuf iSt.[(stSlotIdx StateSlot.SrcLen)] jNodes jTp jMeta
+                    let root = jsonParseBytes iBuf iBuf.Length jNodes jTp jMeta
                     let latN = if root >= 0 then jsonProp jNodes jTp root "latest" else -1
                     if latN >= 0 then
                         verReq <- String.concat2 "^" (jsonAsString jNodes jTp latN)
@@ -391,7 +391,7 @@ let cmdAdd (argv: string array) (startIdx: int) : int =
                     Console.ewriteln (String.concat2 "clef add: failed to read " target)
                     1
                 else
-                    let origStr = bufToString fBuf fSt.[(stSlotIdx StateSlot.SrcLen)]
+                    let origStr = bufToString fBuf fBuf.Length
                     let depLine = String.concat2 pkgName (String.concat2 " = { version = \"" (String.concat2 verReq (String.concat2 "\", registry = \"" (String.concat2 regUrl "\" }\n"))))
                     let newStr =
                         if strContains origStr "[dependencies]" then

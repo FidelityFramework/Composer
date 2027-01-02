@@ -254,7 +254,6 @@ let readFileBytes (path: string) (st: int array) : int array =
                         total <- total + got
             let _ = c_close fd
             if ok && total = sz then
-                st.[(stSlotIdx StateSlot.SrcLen)] <- sz
                 buf
             else
                 st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1

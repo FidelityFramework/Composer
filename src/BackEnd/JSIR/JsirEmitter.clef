@@ -50,7 +50,7 @@ prove jsir_phase4_flags_disjoint =
         && (int CallKind.PromiseAwait) > (int CallKind.SimdFindEq4)
     )
 
-let emitJsirAwait (argId: int) (st: int array) (out: int array) : int =
+let emitJsirAwait (argId: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.await_expression\"("
     emitSsa out st argId
@@ -66,7 +66,7 @@ let isAutoAwaitedJsirCall (nid: int) (ast: AstSoA) (sym: SymStore) : bool =
             ((symEffFnFlags sym (ast.F5.[o])) &&& (int FnFlag.JsAsync)) <> 0
         else false
 
-let emitJsirUnquotedStrSlice (src: int array) (tok: TokenSoA) (ti: int) (st: int array) (out: int array) : unit =
+let emitJsirUnquotedStrSlice (src: int array) (tok: TokenSoA) (ti: int) (st: int array) (out: OutputBuffer) : unit =
     let s = tokStart tok ti
     let l = tokLen tok ti
     if l >= 2 && src.[s] = 34 && src.[s + l - 1] = 34 then
@@ -84,7 +84,7 @@ let tokStrEqLit (src: int array) (tok: TokenSoA) (ti: int) (lit: string) : bool 
         else
             bytesEqLit src s l lit
 
-let emitJsirEscapedSlice (src: int array) (off: int) (slen: int) (st: int array) (out: int array) : unit =
+let emitJsirEscapedSlice (src: int array) (off: int) (slen: int) (st: int array) (out: OutputBuffer) : unit =
     emitOctet out st (int '"')
     let mutable i = 0
     while i < slen do
@@ -99,21 +99,21 @@ let emitJsirEscapedSlice (src: int array) (off: int) (slen: int) (st: int array)
         i <- i + 1
     emitOctet out st (int '"')
 
-let emitJsirSsaDef (st: int array) (out: int array) : int =
+let emitJsirSsaDef (st: int array) (out: OutputBuffer) : int =
     let id = freshSsa st
     emitStr out st "  "
     emitSsa out st id
     emitStr out st " = "
     id
 
-let emitJsirIdent (name: string) (st: int array) (out: int array) : int =
+let emitJsirIdent (name: string) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.identifier\"() <{name = \""
     emitStr out st name
     emitStr out st "\"}> : () -> !jsir.any\n"
     id
 
-let emitJsirSafeIdentBytes (src: int array) (off: int) (slen: int) (st: int array) (out: int array) : unit =
+let emitJsirSafeIdentBytes (src: int array) (off: int) (slen: int) (st: int array) (out: OutputBuffer) : unit =
     if slen > 0 && off >= 0 && off + slen <= src.Length then
         let mutable hasSym = false
         let mutable k = 0
@@ -147,28 +147,28 @@ let emitJsirSafeIdentBytes (src: int array) (off: int) (slen: int) (st: int arra
     else
         emitSlice out st src off slen
 
-let emitJsirIdentSlice (src: int array) (off: int) (slen: int) (st: int array) (out: int array) : int =
+let emitJsirIdentSlice (src: int array) (off: int) (slen: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.identifier\"() <{name = \""
     emitJsirSafeIdentBytes src off slen st out
     emitStr out st "\"}> : () -> !jsir.any\n"
     id
 
-let emitJsirIdentRef (name: string) (st: int array) (out: int array) : int =
+let emitJsirIdentRef (name: string) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.identifier_ref\"() <{name = \""
     emitStr out st name
     emitStr out st "\"}> : () -> !jsir.any\n"
     id
 
-let emitJsirFreshWildRef (st: int array) (out: int array) : int =
+let emitJsirFreshWildRef (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.identifier_ref\"() <{name = \"_u"
     emitInt out st id
     emitStr out st "\"}> : () -> !jsir.any\n"
     id
 
-let emitJsirIdentRefSlice (src: int array) (off: int) (slen: int) (st: int array) (out: int array) : int =
+let emitJsirIdentRefSlice (src: int array) (off: int) (slen: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.identifier_ref\"() <{name = \""
     emitJsirSafeIdentBytes src off slen st out
@@ -179,7 +179,7 @@ let emitJsirIdentRefSlice (src: int array) (off: int) (slen: int) (st: int array
 /// reads, captures and writes. JS forbids redeclaring a let in one block.
 /// The suffix uses a character escaped in source-derived identifiers.
 /// @spec-rule: rule.scope.innermost@0046, rule.scope.fixed-where-written@0046, rule.saturation.projection@0239
-let emitJsirBinding (site: int) (ti: int) (isRef: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) (out: int array) : int =
+let emitJsirBinding (site: int) (ti: int) (isRef: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) (out: OutputBuffer) : int =
     let decl = if ast.Kind.[site] = NodeKind.Let then site else ast.Definition.[site].Idx - 1
     if decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Let && ast.F1.[decl].Idx >= 0 then
         let id = emitJsirSsaDef st out
@@ -194,21 +194,21 @@ let emitJsirBinding (site: int) (ti: int) (isRef: bool) (src: int array) (tok: T
     elif isRef then emitJsirIdentRefSlice src (tokStart tok ti) (tokLen tok ti) st out
     else emitJsirIdentSlice src (tokStart tok ti) (tokLen tok ti) st out
 
-let emitJsirAnfIdent (synthId: int) (st: int array) (out: int array) : int =
+let emitJsirAnfIdent (synthId: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.identifier\"() <{name = \"_anf_"
     emitInt out st synthId
     emitStr out st "\"}> : () -> !jsir.any\n"
     id
 
-let emitJsirAnfIdentRef (synthId: int) (st: int array) (out: int array) : int =
+let emitJsirAnfIdentRef (synthId: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.identifier_ref\"() <{name = \"_anf_"
     emitInt out st synthId
     emitStr out st "\"}> : () -> !jsir.any\n"
     id
 
-let emitJsirBigIntLit (n: int) (st: int array) (out: int array) : int =
+let emitJsirBigIntLit (n: int) (st: int array) (out: OutputBuffer) : int =
     let sId = emitJsirSsaDef st out
     emitStr out st "\"jsir.string_literal\"() <{value = \""
     emitInt out st n
@@ -223,7 +223,7 @@ let emitJsirBigIntLit (n: int) (st: int array) (out: int array) : int =
     emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
     cId
 
-let emitJsirNumLit (n: int) (st: int array) (out: int array) : int =
+let emitJsirNumLit (n: int) (st: int array) (out: OutputBuffer) : int =
     if n < -9007199254740991 || n > 9007199254740991 then
         emitJsirBigIntLit n st out
     elif n < 0 then
@@ -243,7 +243,7 @@ let emitJsirNumLit (n: int) (st: int array) (out: int array) : int =
         emitStr out st ".0 : f64}> : () -> !jsir.any\n"
         id
 
-let emitJsirFloatSlice (src: int array) (off: int) (slen: int) (st: int array) (out: int array) : int =
+let emitJsirFloatSlice (src: int array) (off: int) (slen: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.numeric_literal\"() <{value = "
     let mutable hasDot = false
@@ -264,20 +264,20 @@ let emitJsirFloatSlice (src: int array) (off: int) (slen: int) (st: int array) (
     emitStr out st " : f64}> : () -> !jsir.any\n"
     id
 
-let emitJsirBoolLit (b: bool) (st: int array) (out: int array) : int =
+let emitJsirBoolLit (b: bool) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     if b then emitStr out st "\"jsir.boolean_literal\"() <{value = true}> : () -> !jsir.any\n"
     else emitStr out st "\"jsir.boolean_literal\"() <{value = false}> : () -> !jsir.any\n"
     id
 
-let emitJsirStrConst (s: string) (st: int array) (out: int array) : int =
+let emitJsirStrConst (s: string) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.string_literal\"() <{value = \""
     emitStr out st s
     emitStr out st "\"}> : () -> !jsir.any\n"
     id
 
-let emitJsirStrLitSid (sid: int) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : int =
+let emitJsirStrLitSid (sid: int) (sym: SymStore) (strBuf: int array) (st: int array) (out: OutputBuffer) : int =
     let _sStr = sym.Core.Str
     let so = sid
     let off = _sStr.Off.[so]
@@ -288,7 +288,7 @@ let emitJsirStrLitSid (sid: int) (sym: SymStore) (strBuf: int array) (st: int ar
     emitStr out st "}> : () -> !jsir.any\n"
     id
 
-let emitJsirMember (objId: int) (prop: string) (st: int array) (out: int array) : int =
+let emitJsirMember (objId: int) (prop: string) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.member_expression\"("
     emitSsa out st objId
@@ -297,7 +297,7 @@ let emitJsirMember (objId: int) (prop: string) (st: int array) (out: int array) 
     emitStr out st "\">}> : (!jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirMemberSlice (objId: int) (src: int array) (off: int) (slen: int) (st: int array) (out: int array) : int =
+let emitJsirMemberSlice (objId: int) (src: int array) (off: int) (slen: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.member_expression\"("
     emitSsa out st objId
@@ -306,7 +306,7 @@ let emitJsirMemberSlice (objId: int) (src: int array) (off: int) (slen: int) (st
     emitStr out st "\">}> : (!jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirMemberRefSlice (objId: int) (src: int array) (off: int) (slen: int) (st: int array) (out: int array) : int =
+let emitJsirMemberRefSlice (objId: int) (src: int array) (off: int) (slen: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.member_expression_ref\"("
     emitSsa out st objId
@@ -315,7 +315,7 @@ let emitJsirMemberRefSlice (objId: int) (src: int array) (off: int) (slen: int) 
     emitStr out st "\">}> : (!jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirMemberIdx (objId: int) (idxId: int) (st: int array) (out: int array) : int =
+let emitJsirMemberIdx (objId: int) (idxId: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.member_expression\"("
     emitSsa out st objId
@@ -324,7 +324,7 @@ let emitJsirMemberIdx (objId: int) (idxId: int) (st: int array) (out: int array)
     emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirMemberRefIdx (objId: int) (idxId: int) (st: int array) (out: int array) : int =
+let emitJsirMemberRefIdx (objId: int) (idxId: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.member_expression_ref\"("
     emitSsa out st objId
@@ -333,7 +333,7 @@ let emitJsirMemberRefIdx (objId: int) (idxId: int) (st: int array) (out: int arr
     emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirBin (op: string) (lhsId: int) (rhsId: int) (st: int array) (out: int array) : int =
+let emitJsirBin (op: string) (lhsId: int) (rhsId: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.binary_expression\"("
     emitSsa out st lhsId
@@ -344,7 +344,7 @@ let emitJsirBin (op: string) (lhsId: int) (rhsId: int) (st: int array) (out: int
     emitStr out st "\"}> : (!jsir.any, !jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirUnary (op: string) (argId: int) (st: int array) (out: int array) : int =
+let emitJsirUnary (op: string) (argId: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.unary_expression\"("
     emitSsa out st argId
@@ -353,7 +353,7 @@ let emitJsirUnary (op: string) (argId: int) (st: int array) (out: int array) : i
     emitStr out st "\", prefix = true}> : (!jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirAssign (lhsRefId: int) (rhsId: int) (st: int array) (out: int array) : int =
+let emitJsirAssign (lhsRefId: int) (rhsId: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.assignment_expression\"("
     emitSsa out st lhsRefId
@@ -362,14 +362,14 @@ let emitJsirAssign (lhsRefId: int) (rhsId: int) (st: int array) (out: int array)
     emitStr out st ") <{operator_ = \"=\"}> : (!jsir.any, !jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirAnyTypes (cnt: int) (st: int array) (out: int array) : unit =
+let emitJsirAnyTypes (cnt: int) (st: int array) (out: OutputBuffer) : unit =
     let mutable i = 0
     while i < cnt do
         if i > 0 then emitStr out st ", "
         emitStr out st "!jsir.any"
         i <- i + 1
 
-let emitJsirCallIds (calleeId: int) (argIds: int array) (argCnt: int) (st: int array) (out: int array) : int =
+let emitJsirCallIds (calleeId: int) (argIds: int array) (argCnt: int) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.call_expression\"("
     emitSsa out st calleeId
@@ -383,7 +383,7 @@ let emitJsirCallIds (calleeId: int) (argIds: int array) (argCnt: int) (st: int a
     emitStr out st ") -> !jsir.any\n"
     id
 
-let emitJsirCall0 (fnName: string) (st: int array) (out: int array) : int =
+let emitJsirCall0 (fnName: string) (st: int array) (out: OutputBuffer) : int =
     let fId = emitJsirIdent fnName st out
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.call_expression\"("
@@ -391,7 +391,7 @@ let emitJsirCall0 (fnName: string) (st: int array) (out: int array) : int =
     emitStr out st ") : (!jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirCall1 (fnName: string) (a0: int) (st: int array) (out: int array) : int =
+let emitJsirCall1 (fnName: string) (a0: int) (st: int array) (out: OutputBuffer) : int =
     let fId = emitJsirIdent fnName st out
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.call_expression\"("
@@ -401,7 +401,7 @@ let emitJsirCall1 (fnName: string) (a0: int) (st: int array) (out: int array) : 
     emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirCall2 (fnName: string) (a0: int) (a1: int) (st: int array) (out: int array) : int =
+let emitJsirCall2 (fnName: string) (a0: int) (a1: int) (st: int array) (out: OutputBuffer) : int =
     let fId = emitJsirIdent fnName st out
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.call_expression\"("
@@ -413,7 +413,7 @@ let emitJsirCall2 (fnName: string) (a0: int) (a1: int) (st: int array) (out: int
     emitStr out st ") : (!jsir.any, !jsir.any, !jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirCall3 (fnName: string) (a0: int) (a1: int) (a2: int) (st: int array) (out: int array) : int =
+let emitJsirCall3 (fnName: string) (a0: int) (a1: int) (a2: int) (st: int array) (out: OutputBuffer) : int =
     let fId = emitJsirIdent fnName st out
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.call_expression\"("
@@ -427,14 +427,14 @@ let emitJsirCall3 (fnName: string) (a0: int) (a1: int) (a2: int) (st: int array)
     emitStr out st ") : (!jsir.any, !jsir.any, !jsir.any, !jsir.any) -> !jsir.any\n"
     id
 
-let emitJsirMathCall1 (methodName: string) (a0: int) (st: int array) (out: int array) : int =
+let emitJsirMathCall1 (methodName: string) (a0: int) (st: int array) (out: OutputBuffer) : int =
     let mObj = emitJsirIdent "Math" st out
     let mFn = emitJsirMember mObj methodName st out
     let args : int array = Array.zeroCreate 1
     args.[0] <- a0
     emitJsirCallIds mFn args 1 st out
 
-let emitJsirMathCall2 (methodName: string) (a0: int) (a1: int) (st: int array) (out: int array) : int =
+let emitJsirMathCall2 (methodName: string) (a0: int) (a1: int) (st: int array) (out: OutputBuffer) : int =
     let mObj = emitJsirIdent "Math" st out
     let mFn = emitJsirMember mObj methodName st out
     let args : int array = Array.zeroCreate 2
@@ -442,17 +442,17 @@ let emitJsirMathCall2 (methodName: string) (a0: int) (a1: int) (st: int array) (
     args.[1] <- a1
     emitJsirCallIds mFn args 2 st out
 
-let emitJsirReturn (valId: int) (st: int array) (out: int array) : unit =
+let emitJsirReturn (valId: int) (st: int array) (out: OutputBuffer) : unit =
     emitStr out st "  \"jsir.return_statement\"("
     emitSsa out st valId
     emitStr out st ") : (!jsir.any) -> ()\n"
 
-let emitJsirExprStmt (valId: int) (st: int array) (out: int array) : unit =
+let emitJsirExprStmt (valId: int) (st: int array) (out: OutputBuffer) : unit =
     emitStr out st "  \"jsir.expression_statement\"("
     emitSsa out st valId
     emitStr out st ") : (!jsir.any) -> ()\n"
 
-let emitJsirExprsEnd (ids: int array) (cnt: int) (st: int array) (out: int array) : unit =
+let emitJsirExprsEnd (ids: int array) (cnt: int) (st: int array) (out: OutputBuffer) : unit =
     emitStr out st "  \"jsir.exprs_region_end\"("
     let mutable i = 0
     while i < cnt do
@@ -463,7 +463,7 @@ let emitJsirExprsEnd (ids: int array) (cnt: int) (st: int array) (out: int array
     emitJsirAnyTypes cnt st out
     emitStr out st ") -> ()\n"
 
-let emitJsirVarDeclInit (kind: string) (name: string) (valId: int) (st: int array) (out: int array) : unit =
+let emitJsirVarDeclInit (kind: string) (name: string) (valId: int) (st: int array) (out: OutputBuffer) : unit =
     emitStr out st "  \"jsir.variable_declaration\"() <{kind = \""
     emitStr out st kind
     emitStr out st "\"}> ({\n"
@@ -485,7 +485,7 @@ let emitJsirVarDeclInit (kind: string) (name: string) (valId: int) (st: int arra
 let jsirOverloadedOp (fi: int) (owner: int) (src: int array) (sym: SymStore) : bool =
     let ops = sym.Ext.CeOp
     let fns = sym.Core.Fn
-    let count = sym.Raw.[symSlot SymRegion.CeOpCnt]
+    let count = sym.Ext.CeOp.Used
     let mutable i = 0
     let mutable clash = false
     while i < count && i < ops.FnId.Length && not clash do
@@ -499,7 +499,7 @@ let jsirOverloadedOp (fi: int) (owner: int) (src: int array) (sym: SymStore) : b
     clash
 
 /// @spec-rule: rule.entry-point.jsir-module-export@0206
-let emitJsirFnNameRaw (fi: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitJsirFnNameRaw (fi: int) (src: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let _sFn = sym.Core.Fn
     let _sMod = sym.Core.Mod
     let fo = fi
@@ -522,7 +522,7 @@ let emitJsirFnNameRaw (fi: int) (src: int array) (sym: SymStore) (st: int array)
         emitStr out st "_m"
         emitInt out st (_sFn.Aux.[fo] &&& 65535)
 
-let emitJsirFnIdent (fi: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : int =
+let emitJsirFnIdent (fi: int) (src: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.identifier\"() <{name = \""
     emitJsirFnNameRaw fi src sym st out
@@ -531,7 +531,7 @@ let emitJsirFnIdent (fi: int) (src: int array) (sym: SymStore) (st: int array) (
 
 /// Shallow-clone a `struct` record containing mutable fields (`RecFlag.Struct | RecFlag.HasMutFld`, not `NoCopy`)
 /// on value copy so mutations to one binding never alias another (`rule.struct.copied-by-value@0139`).
-let emitJsirMaybeCloneStruct (vId0: int) (ty: int) (rhsNode: int) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) : int =
+let emitJsirMaybeCloneStruct (vId0: int) (ty: int) (rhsNode: int) (ast: AstSoA) (sym: SymStore) (st: int array) (out: OutputBuffer) : int =
     if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase)
        && (rhsNode < 0 || (int ast.Kind.[rhsNode]) <> (int NodeKind.Record))
        && not (isPassingRefTy ty) then
@@ -551,7 +551,7 @@ let emitJsirMaybeCloneStruct (vId0: int) (ty: int) (rhsNode: int) (ast: AstSoA) 
         else vId0
     else vId0
 
-let emitJsirUseAnonIdent (idx: int) (isRef: bool) (st: int array) (out: int array) : int =
+let emitJsirUseAnonIdent (idx: int) (isRef: bool) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     if isRef then emitStr out st "\"jsir.identifier_ref\"() <{name = \"__use_anon_"
     else emitStr out st "\"jsir.identifier\"() <{name = \"__use_anon_"
@@ -560,7 +560,7 @@ let emitJsirUseAnonIdent (idx: int) (isRef: bool) (st: int array) (out: int arra
     id
 
 /// Emit LIFO deterministic `Dispose ()` calls for `use`-bound resources in a block (`rule.use.demand-and-dispose@0144`).
-let emitJsirUseDisposals (useToks: int array) (useDisps: int array) (useCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitJsirUseDisposals (useToks: int array) (useDisps: int array) (useCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let n1 = if useCnt < useToks.Length then useCnt else useToks.Length
     let n2 = if n1 < useDisps.Length then n1 else useDisps.Length
     let mutable ui = n2 - 1
@@ -577,7 +577,7 @@ let emitJsirUseDisposals (useToks: int array) (useDisps: int array) (useCnt: int
             emitJsirExprStmt cU st out
         ui <- ui - 1
 
-let emitJsirExternNameLit (cfi: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) (out: int array) : int =
+let emitJsirExternNameLit (cfi: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) (out: OutputBuffer) : int =
     let _sFn = sym.Core.Fn
     let cfo = cfi
     let cSymTok = _sFn.Aux.[cfo]
@@ -605,7 +605,7 @@ let isJsirNestedOptTy (ty: int) (sym: SymStore) : bool =
     else false
 
 /// @spec-rule: rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-interior-null-or-undefined@0180, rule.js-boundary.narrowing-only@0180
-let wrapJsirOutboundArg (valId: int) (paramTy: int) (sym: SymStore) (st: int array) (out: int array) : int =
+let wrapJsirOutboundArg (valId: int) (paramTy: int) (sym: SymStore) (st: int array) (out: OutputBuffer) : int =
     let _sFnSig = sym.Core.FnSig
     if isJsirNestedOptTy paramTy sym then emitJsirCall1 "__clef_out_opt_null" valId st out
     elif isJsirOptTy paramTy then emitJsirCall1 "__clef_out_opt" valId st out
@@ -629,7 +629,7 @@ let wrapJsirOutboundArg (valId: int) (paramTy: int) (sym: SymStore) (st: int arr
     else valId
 
 /// @spec-rule: rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-interior-null-or-undefined@0180, rule.option.jsir-erasure-sound@0187
-let wrapJsirInboundRet (valId: int) (retTy: int) (isTier0: bool) (sym: SymStore) (st: int array) (out: int array) : int =
+let wrapJsirInboundRet (valId: int) (retTy: int) (isTier0: bool) (sym: SymStore) (st: int array) (out: OutputBuffer) : int =
     let _sRes = sym.Core.Res
     if isTier0 then
         if isJsirNestedOptTy retTy sym then emitJsirCall1 "__clef_in_opt_null" valId st out
@@ -646,7 +646,7 @@ let wrapJsirInboundRet (valId: int) (retTy: int) (isTier0: bool) (sym: SymStore)
         else valId
     else valId
 
-let emitJsirHostGet (fi: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) (out: int array) : int =
+let emitJsirHostGet (fi: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) (out: OutputBuffer) : int =
     let _sFn = sym.Core.Fn
     let fo = fi
     let flags = (symEffFnFlags sym (fo))
@@ -657,7 +657,7 @@ let emitJsirHostGet (fi: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (
         else emitJsirCall1 "__clef_get_host" nameId st out
     wrapJsirInboundRet rawId (symEffFnRetTy sym (fo)) isTier0 sym st out
 
-let emitJsirCtorField (valId: int) (cKind: int) (tag: int) (si: int) (st: int array) (out: int array) : int =
+let emitJsirCtorField (valId: int) (cKind: int) (tag: int) (si: int) (st: int array) (out: OutputBuffer) : int =
     let ck = toPatCtorKind cKind
     if ck = PatCtorKind.OptionSome || (ck = PatCtorKind.ResultCase && tag = 0) then emitJsirMember valId "value" st out
     elif ck = PatCtorKind.ResultCase && tag = 1 then emitJsirMember valId "error" st out
@@ -670,7 +670,7 @@ let emitJsirCtorField (valId: int) (cKind: int) (tag: int) (si: int) (st: int ar
         emitStr out st "\">}> : (!jsir.any) -> !jsir.any\n"
         fid
 
-let emitJsirTupElem (valId: int) (ti: int) (st: int array) (out: int array) : int =
+let emitJsirTupElem (valId: int) (ti: int) (st: int array) (out: OutputBuffer) : int =
     let idxLit = emitJsirNumLit ti st out
     let elId = emitJsirSsaDef st out
     emitStr out st "\"jsir.member_expression\"("
@@ -687,7 +687,7 @@ let rec jsirPatIsSimpleVarOrWild (pid: int) (ast: AstSoA) : bool =
         pk = (int NodeKind.PatWild) || (pk = (int NodeKind.PatVar) && ast.F4.[pid].Idx = 0)
 
 /// @spec-rule: rule.pattern.wildcard.matches@0042, rule.pattern.constant.matches@0042, rule.pattern.tuple.matches@0042, rule.pattern.or.matches@0042, rule.pattern.union-case.matches@0053, rule.pattern.enumeration-constant@0057, rule.pattern.array.matches@0060, rule.pattern.cons.on-array@0068, rule.pattern.cons.on-string@0068, rule.pattern.name-is-literal@0087, rule.pattern.constant.negative@0102
-let rec emitJsirPatCond (patN: int) (valId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) (depth: int) : int =
+let rec emitJsirPatCond (patN: int) (valId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: OutputBuffer) (depth: int) : int =
     require (0 <= depth && depth <= 64)
     decreases (64 - depth)
     if patN < 0 || depth >= 64 then emitJsirBoolLit false st out
@@ -942,7 +942,7 @@ let rec emitJsirPatCond (patN: int) (valId: int) (src: int array) (tok: TokenSoA
         | _ ->
             emitJsirBoolLit true st out
 
-let rec emitJsirPatAndBinds (pid: int) (valId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (out: int array) (depth: int) : unit =
+let rec emitJsirPatAndBinds (pid: int) (valId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (out: OutputBuffer) (depth: int) : unit =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)
     if pid >= 0 && depth < 32 then
@@ -1037,7 +1037,7 @@ let rec emitJsirPatAndBinds (pid: int) (valId: int) (src: int array) (tok: Token
 /// @spec-rule: rule.check.elided-gives-then-branch@0034, rule.enforcement.hybrid.proved.guard-elided@0013, rule.conditional.is-match@0030, rule.conditional.no-else-is-unit@0030, rule.shortcut.and@0030, rule.shortcut.or@0030, rule.not.value@0080
 /// @spec-rule: rule.arithmetic.demand@0044, rule.arithmetic.integer-exact@0044, rule.division.integer-value@0044, rule.remainder.integer-value@0044, rule.remainder.real-value@0086, rule.comparison.integer-value@0044, rule.bitwise.demand@0050
 /// @spec-rule: rule.assignment.demand@0040, rule.field-assignment.demand@0055, rule.field-access.demand@0051, rule.while.is-conditional@0041, rule.for.range.demand@0041, rule.for.sequence@0090, rule.array-expression.makes@0060, rule.cons.is-case-expression@0059, rule.cons.tail-evaluated@0065, rule.string.treated-as-array@0068, rule.concatenation.value@0078
-let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : int =
+let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: OutputBuffer) : int =
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
@@ -3456,7 +3456,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
 
 /// Emit one 64-bit exact integer binary helper (`__clef_i64_add`/`sub`/`mul`/`div`/`mod`/`and`/`or`/`xor`/`shl`/`shr`)
 /// in genuine `jsir`/`jshir` MLIR (`spec/width-inference.md §8`: fast SMI path + `BigInt.asIntN(64, ...)` fallback).
-let emitJsirI64BinFn (fnName: string) (opStr: string) (mode: int) (st: int array) (out: int array) : unit =
+let emitJsirI64BinFn (fnName: string) (opStr: string) (mode: int) (st: int array) (out: OutputBuffer) : unit =
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
     emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \""
     emitStr out st fnName
@@ -3561,7 +3561,7 @@ let emitJsirI64BinFn (fnName: string) (opStr: string) (mode: int) (st: int array
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
 /// @spec-rule: rule.interpolated-string.real-form@0079, rule.interpolated-string.real-exponent-bounds@0195, rule.string.numeric-format-supplied@0237
-let emitJsirRealText (st: int array) (out: int array) : unit =
+let emitJsirRealText (st: int array) (out: OutputBuffer) : unit =
     // String(v) already chooses the shortest digits and exponent bounds.
     // Integral values in plain notation also need a fractional digit.
     emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_real_text\">}> ({\n"
@@ -3590,7 +3590,7 @@ let emitJsirRealText (st: int array) (out: int array) : unit =
     emitJsirReturn (emitJsirCall1 "String" (emitJsirIdent "v" st out) st out) st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n"
 
-let emitJsirI64Helpers (st: int array) (out: int array) : unit =
+let emitJsirI64Helpers (st: int array) (out: OutputBuffer) : unit =
     // export function __clef_i64_norm(v) { const w = BigInt.asIntN(64, v); if (w >= BigInt("-9007199254740991")) { if (w <= BigInt("9007199254740991")) return Number(w); } return w; }
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
     emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_i64_norm\">}> ({\n"
@@ -3669,7 +3669,7 @@ let emitJsirI64Helpers (st: int array) (out: int array) : unit =
 /// Emit the Clef Declared Boundary Preamble in genuine Google `jsir`/`jshir` MLIR (`spec/javascript-boundary.md §3-§8`).
 /// All `jsir.null_literal` and `"undefined"` occurrences are strictly confined inside this preamble!
 /// @spec-rule: rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.narrowing-only@0180, rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-interior-null-or-undefined@0180
-let emitJsirPreamble (st: int array) (out: int array) : unit =
+let emitJsirPreamble (st: int array) (out: OutputBuffer) : unit =
     emitJsirI64Helpers st out
     emitJsirRealText st out
     // export function __clef_ok(value) { return { tag: 0, value }; }
@@ -4333,7 +4333,7 @@ let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
 /// @spec-rule: rule.entry.jsir.module-export@0007
-let emitJsirPreambleTail (st: int array) (out: int array) : unit =
+let emitJsirPreambleTail (st: int array) (out: OutputBuffer) : unit =
     // export function __clef_simd_find_eq4(a, s, n, v)
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
     emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_simd_find_eq4\">}> ({\n"
@@ -4484,7 +4484,7 @@ let emitJsirPreambleTail (st: int array) (out: int array) : unit =
     emitJsirReturn codeRet st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
-let emitJsirStdlibShims (st: int array) (out: int array) : unit =
+let emitJsirStdlibShims (st: int array) (out: OutputBuffer) : unit =
     // export function __clef_arr_blit(s, so, d, doff, n) { let i = 0; while (i < n) { d[doff + i] = s[so + i]; i = i + 1; } return 0; }
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
     emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_arr_blit\">}> ({\n"
@@ -5537,7 +5537,7 @@ let emitJsirStdlibShims (st: int array) (out: int array) : unit =
 
 /// Wave 2C String UTF-8/scalar & numeric parsing JSIR runtime shims (Sets 0068, 0219, 0237).
 /// @spec-rule: rule.string.treated-as-array@0068, rule.string.slice-type@0068, rule.string.slice-gives-string@0068, rule.pattern.cons.on-string@0068, rule.string.operations.supplied@0219, rule.string.length-semantics@0219, rule.string.byte-conversions.snapshot@0219, rule.string.numeric-format-supplied@0237, rule.numeric.parse-supplied@0237, rule.arena.alloc-aligned@0223, rule.arena.floor-sentinel@0223, rule.arena.try-alloc-supplied@0223
-let emitJsirWave2cShims (st: int array) (out: int array) : unit =
+let emitJsirWave2cShims (st: int array) (out: OutputBuffer) : unit =
     // __clef_str_byte_len(s): new TextEncoder().encode(s).length
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_str_byte_len\">}> ({\n"
     let sbl0 = emitJsirIdentRef "s" st out
@@ -6707,7 +6707,7 @@ let emitJsirWave2cShims (st: int array) (out: int array) : unit =
     emitJsirReturn (emitJsirNumLit 1 st out) st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
-let emitJsirBodyExpr (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : unit =
+let emitJsirBodyExpr (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: OutputBuffer) : unit =
     if bodyN >= 0 && (int ast.Kind.[bodyN]) = (int NodeKind.Block) then
         let o = bodyN
         let bStart = ast.F1.[o].Idx
@@ -6834,7 +6834,7 @@ let emitJsirBodyExpr (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
         let retVal = emitJsirExpr bodyN src tok ast ex sym strBuf st out
         emitJsirReturn retVal st out
 
-let emitJsirMemoIdent (fi: int) (isVal: bool) (isRef: bool) (st: int array) (out: int array) : int =
+let emitJsirMemoIdent (fi: int) (isVal: bool) (isRef: bool) (st: int array) (out: OutputBuffer) : int =
     let id = emitJsirSsaDef st out
     if isRef then emitStr out st "\"jsir.identifier_ref\"() <{name = \"__clef_m_"
     else emitStr out st "\"jsir.identifier\"() <{name = \"__clef_m_"
@@ -6843,7 +6843,7 @@ let emitJsirMemoIdent (fi: int) (isVal: bool) (isRef: bool) (st: int array) (out
     else emitStr out st "_s\"}> : () -> !jsir.any\n"
     id
 
-let emitJsirMemoLetZero (fi: int) (isVal: bool) (st: int array) (out: int array) : unit =
+let emitJsirMemoLetZero (fi: int) (isVal: bool) (st: int array) (out: OutputBuffer) : unit =
     emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
     let rId = emitJsirMemoIdent fi isVal true st out
     let zId = emitJsirNumLit 0 st out
@@ -6858,7 +6858,7 @@ let emitJsirMemoLetZero (fi: int) (isVal: bool) (st: int array) (out: int array)
     emitStr out st ") : (!jsir.any) -> ()\n"
     emitStr out st "  }) : () -> ()\n"
 
-let emitJsirMemoStore (fi: int) (valId: int) (st: int array) (out: int array) : unit =
+let emitJsirMemoStore (fi: int) (valId: int) (st: int array) (out: OutputBuffer) : unit =
     let vRef = emitJsirMemoIdent fi true true st out
     let aVal = emitJsirAssign vRef valId st out
     emitJsirExprStmt aVal st out
@@ -6867,7 +6867,7 @@ let emitJsirMemoStore (fi: int) (valId: int) (st: int array) (out: int array) : 
     let aSt = emitJsirAssign sRef oneId st out
     emitJsirExprStmt aSt st out
 
-let emitJsirMemoBodyAssign (fi: int) (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : unit =
+let emitJsirMemoBodyAssign (fi: int) (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: OutputBuffer) : unit =
     if bodyN >= 0 && (int ast.Kind.[bodyN]) = (int NodeKind.Block) then
         let o = bodyN
         let bStart = ast.F1.[o].Idx
@@ -6994,7 +6994,7 @@ let emitJsirMemoBodyAssign (fi: int) (bodyN: int) (src: int array) (tok: TokenSo
         let retVal = emitJsirExpr bodyN src tok ast ex sym strBuf st out
         emitJsirMemoStore fi retVal st out
 
-let emitJsirHostClass (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitJsirHostClass (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let _sFn = sym.Core.Fn
     let fo = fi
     let dn = _sFn.DeclNode.[fo]
@@ -7126,13 +7126,13 @@ let emitJsirHostClass (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
 /// Stage 4 read-only JSIR emitter consuming `BackendEmitCtx` (`EmittedSoA` + 1-byte `Widths` + `BackendHostMeta` for all 13 `FnFlag`s & 4 `RecFlag`s).
 /// @spec-rule: rule.entry.jsir.module-export@0007, rule.js-boundary.profile-scoped@0180, rule.startup.lazy-by-default@0206, rule.startup.eager-frontiers-ordered@0206, rule.demand.eager@0029, rule.width-inference.boundary-coverage@0170, rule.contracts.erased-clauses-proof-only@0038
 /// @spec-diag: CLEF3064@0233
-let emitJsirFileWithCtx (emitCtx: BackendEmitCtx) (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : unit =
+let emitJsirFileWithCtx (emitCtx: BackendEmitCtx) (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: OutputBuffer) : unit =
     // JSIR exact IEEE-754 integer envelope check: reject enums exceeding 53 exact bits (`CCS8012`)
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     let _sEnum = sym.Ext.Enum
     let jsAllowLazy = beAllowsCallByNeed emitCtx
-    let enumCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
+    let enumCnt = sym.Ext.Enum.Used
     let mutable eChk = 0
     while eChk < enumCnt && eChk < sym.Ext.Enum.CaseCnt.Length do
         let eMeta = _sEnum.MetaWord.[eChk]
@@ -7140,7 +7140,7 @@ let emitJsirFileWithCtx (emitCtx: BackendEmitCtx) (runEntry: bool) (src: int arr
             st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             Console.ewriteln "CCS8012 [RangeOverflow]: enum exact bit-width exceeds JSIR 53-bit exact integer envelope"
         eChk <- eChk + 1
-    st.[(stSlotIdx StateSlot.OutLen)] <- 0
+    outputBufferReset out
     st.[(stSlotIdx StateSlot.Ssa)] <- 0
     sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <- 0
     emitStr out st "\"jsir.file\"() <{comments = []}> ({\n"
@@ -7355,5 +7355,5 @@ let emitJsirFileWithCtx (emitCtx: BackendEmitCtx) (runEntry: bool) (src: int arr
     emitStr out st "}, {\n^bb0:\n}) : () -> ()\n"
     emitStr out st "}) : () -> ()\n"
 
-let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : unit =
+let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: OutputBuffer) : unit =
     emitJsirFileWithCtx (backendEmitCtxEmpty false) runEntry src tok ast ex sym strBuf st out

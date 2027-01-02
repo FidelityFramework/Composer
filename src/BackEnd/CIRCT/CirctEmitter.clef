@@ -20,7 +20,7 @@ let fpgaTypeBits (sym: SymStore) (ty: int) : int =
     if ty = (int PrimType.Bool) then 1
     elif isEnumTy ty then
         let rei = ty - (int TypeRange.EnumBase)
-        if rei >= 0 && rei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && rei < _sEnum.MetaWord.Length then
+        if rei >= 0 && rei < sym.Ext.Enum.Used && rei < _sEnum.MetaWord.Length then
             let eb = enumMetaExactBits _sEnum.MetaWord.[rei]
             if eb > 0 then eb else 32
         else 32
@@ -50,7 +50,7 @@ let fpgaIsErasedNodeKind (k: NodeKind) : bool =
     k = NodeKind.DeclRequireLet || k = NodeKind.DeclProveLet
 
 /// @spec-rule: rule.check.elided-gives-then-branch@0034, rule.enforcement.hybrid.proved.guard-elided@0013
-let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : int =
+let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : int =
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
     let _sRecBitFld = sym.Ext.RecBitFld
@@ -359,7 +359,8 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
 
 /// Stage 4 read-only CIRCT/FPGA emitter (`Has_no_heap` strictly `Eager`) consuming `BackendEmitCtx` (`EmittedSoA` + 1-byte `Widths` + `BackendHostMeta`).
 /// @spec-rule: rule.struct-of-arrays.columnar-record@0154, rule.ntu.coeffects-preserved@0232, rule.contracts.erased-clauses-proof-only@0038, rule.section.per-target-context@0233
-let emitFpgaFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+let emitFpgaFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer) : unit =
+    outputBufferReset out
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
@@ -448,5 +449,5 @@ let emitFpgaFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSo
             fi <- fi + 1
         emitStr out st "}\n"
 
-let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer) : unit =
     emitFpgaFileWithCtx (backendEmitCtxEmpty true) src tok ast ex sym st phgNodes out

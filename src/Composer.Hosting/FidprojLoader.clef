@@ -550,9 +550,9 @@ module FidprojHost =
         require (tMeta.Length >= 8)
         let pSt : int array = Array.zeroCreate 64
         let buf = readFileBytes path pSt
-        if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || pSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then HOST_PARSE_IO_ERR
+        if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || buf.Length <= 0 then HOST_PARSE_IO_ERR
         else
-            let len = pSt.[(stSlotIdx StateSlot.SrcLen)]
+            let len = buf.Length
             if len > 0 && len <= buf.Length then
                 if hostTryParseTomlBytes buf len tNodes tPool tMeta allowFlatDeps = FD_OK then HOST_PARSE_OK
                 else HOST_PARSE_TOML_ERR
@@ -737,7 +737,7 @@ module FidprojHost =
         let proj = readFileBytes normProj pSt
         if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then HOST_PARSE_IO_ERR
         else
-            let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
+            let projLen = proj.Length
             if hostParseFidprojBytes normProj proj projLen outMeta defaultVer wordSizeOut depKeys depKinds depVal1 depVal2 depStart depCntOut srcPathsOut srcStart srcCntOut preserveCase onlyFidprojDeps joinSources onlyClefFs dedupSrcs = FD_OK then
                 HOST_PARSE_OK
             else
@@ -750,13 +750,13 @@ module FidprojHost =
         outMeta.[2] <- "executable"
         let pSt : int array = Array.zeroCreate 64
         let proj = readFileBytes projPath pSt
-        if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || pSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then false
+        if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || proj.Length <= 0 then false
         else
             let emptyS : string array = Array.zeroCreate 0
             let emptyI : int array = Array.zeroCreate 0
             let dc : int array = Array.zeroCreate 1
             let sc : int array = Array.zeroCreate 1
-            let err = hostParseFidprojBytes projPath proj pSt.[(stSlotIdx StateSlot.SrcLen)] outMeta defaultVer emptyI emptyS emptyI emptyS emptyS 0 dc emptyS 0 sc false false false false false
+            let err = hostParseFidprojBytes projPath proj proj.Length outMeta defaultVer emptyI emptyS emptyI emptyS emptyS 0 dc emptyS 0 sc false false false false false
             err = FD_OK
 
     let hostReadPackageMeta (projPath: string) (outMeta: string array) : bool =

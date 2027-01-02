@@ -117,10 +117,10 @@ let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPref
             if rdSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                 Console.ewriteln "clef: failed to read jsir_gen output"
                 1
-            elif jsirLen > 0 && rdSt.[(stSlotIdx StateSlot.SrcLen)] = 0 then
+            elif jsirLen > 0 && jsBytes.Length = 0 then
                 Console.ewriteln "clef: jsir_gen produced empty 0-byte JS output (fail-closed)"
                 1
-            elif writeFileBytes outPath jsBytes rdSt.[(stSlotIdx StateSlot.SrcLen)] <> 0 then
+            elif writeFileBytes outPath jsBytes jsBytes.Length <> 0 then
                 Console.ewriteln "clef: failed to write JS output file"
                 1
             else
@@ -380,7 +380,7 @@ let literal SHARD_BIND_STRIDE = 6
 /// bytes are compared in full. Dense obligation numbers have meaning only
 /// within the same ordered set of typed sites and their storage effects.
 /// @spec-rule: rule.saturation.identity@0239, rule.saturation.revision@0239
-let shardProofInput (opts: FrontendPipelineOptions) (src: int array) (ast: AstSoA) (sym: SymStore) (st: int array) (obs: PhgObsSoA) (count: int) : PhgProofInput =
+let shardProofInput (opts: FrontendPipelineOptions) (src: int array) (srcLen: int) (ast: AstSoA) (sym: SymStore) (st: int array) (obs: PhgObsSoA) (count: int) : PhgProofInput =
     let inputs = phgProofInputs 1
     phgInputWord inputs 0 opts.TargetPlat
     phgInputWord inputs 0 opts.CapMode
@@ -389,7 +389,7 @@ let shardProofInput (opts: FrontendPipelineOptions) (src: int array) (ast: AstSo
     phgInputWord inputs 0 opts.FoldMask
     phgInputWord inputs 0 (astStatedCount ast)
     phgInputWord inputs 0 sym.Core.Fn.Used.[0]
-    phgInputBytes inputs 0 src 0 st.[stSlotIdx StateSlot.SrcLen]
+    phgInputBytes inputs 0 src 0 srcLen
     phgInputWord inputs 0 count
     let mutable i = 0
     while i < count && i < obs.Site.Length do
@@ -1414,7 +1414,7 @@ type FrontendPipelineResult : struct =
     { Tok: TokenSoA
       Ast: AstSoA
       Ex: int array
-      Stk: int array
+      Stk: ScratchStack
       Sym: SymStore
       StrBuf: int array
       PhgHdr: int array
@@ -1539,7 +1539,7 @@ let applyCExportBareManifest
     (sym: SymStore) (st: int array) : int =
     let rdSt : int array = Array.zeroCreate 64
     let data = readFileBytes barePath rdSt
-    let dataLen = rdSt.[(stSlotIdx StateSlot.SrcLen)]
+    let dataLen = data.Length
     if rdSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || dataLen < 8 then
         Console.ewriteln (String.concat2 "clef compile: failed to read --export-bare descriptor: " barePath)
         1
@@ -1891,7 +1891,7 @@ let astMutClamp (n: int) (cap: int) : int =
 let astMutSnapshotCapture (ast: AstSoA) (sym: SymStore) (st: int array) : AstMutationSnapshot =
     require (st.Length >= 64)
     let rawAst = (astStatedCount ast)
-    let rawEx = st.[stSlotIdx StateSlot.ExCnt]
+    let rawEx = (astStatedExCount ast)
     let n0 = astMutClamp rawAst ast.Kind.Length
     let n1 = astMutClamp n0 ast.F1.Length
     let n2 = astMutClamp n1 ast.F2.Length
@@ -1950,8 +1950,7 @@ let astMutSnapshotCapture (ast: AstSoA) (sym: SymStore) (st: int array) : AstMut
         decreases (rfN - i)
         rfTy.[i] <- sym.Core.RecFld.Ty.[i]
         i <- i + 1
-    let capSlot = symSlot SymRegion.CapCnt
-    let rawCap = if capSlot >= 0 && capSlot < sym.Raw.Length then sym.Raw.[capSlot] else 0
+    let rawCap = sym.Ext.Cap.Used
     let capN = astMutClamp rawCap sym.Ext.Cap.Ty.Length
     let capTy : int array = Array.zeroCreate capN
     i <- 0
@@ -2122,10 +2121,10 @@ let verifyFormStructureGate (form: FormSoA) (st: int array) : bool =
 /// Verify the fail-closed 256-bit freeze checksum barrier after `stage` over both stated `Ast/Ex/SymStore`
 /// and (when present) frozen `FormSoA` + all 14 stated side tables.
 /// Emits `freeze-barrier: stage=<stage> OK` on match, or records a fail-closed error on drift.
-let verifyFreezeBarrier (stage: string) (ast: AstSoA) (ex: int array) (sym: SymStore) (form: FormSoA) (hasForm: bool) (st: int array) : bool =
+let verifyFreezeBarrier (stage: string) (tok: TokenSoA) (fileSpans: FileSpanSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (form: FormSoA) (hasForm: bool) (st: int array) : bool =
     require (st.Length >= 64)
     let actual : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
-    let okAst = phgVerifyFreezeDigest ast ex sym st actual
+    let okAst = phgVerifyFreezeDigest tok fileSpans ast ex sym st actual
     let fActual : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
     let okForm =
         if not hasForm then true
@@ -2183,7 +2182,7 @@ let configuredForallLimit () : int =
 let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (ccPool: CcPoolStore) (opts: FrontendPipelineOptions) : FrontendPipelineResult =
     require (st.Length >= 64 && ccPool.Raw.Length >= CC_POOL_LEN)
     ensure fun r -> r.PhgHdr.Length >= 32 && r.Stats.Length >= 30 && r.FnCacheHdr.Length >= 8
-    let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let srcLen = fileSpans.ByteCount.[0]
     let tBase = if opts.CapMode = 2 then 131072 else 32768
     let tSrc = srcLen + 32
     let tokCap = if tSrc > tBase then tSrc else tBase
@@ -2201,7 +2200,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let initialTokens = if cachedLex then tokCap else max tBase (srcLen / 5)
     let mutable tok = tokenSoaCreate initialTokens
     let ex : int array = Array.zeroCreate (max 0 exCap)
-    let stk : int array = Array.zeroCreate (max 0 stkCap)
+    let stk = scratchStackCreate (max 0 stkCap)
     let sym = symStoreCreate symCap
     sym.Journal.State.[PHG_FORALL_UNROLL_LIMIT] <- configuredForallLimit ()
     if opts.TraceSaturation then sym.Journal.State.[0] <- 1
@@ -2276,12 +2275,12 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         let initial : int array = Array.zeroCreate st.Length
         Array.blit st 0 initial 0 st.Length
         let initialDiag = sym.Ext.Diag.Used
-        lexAll src tok st
+        lexAll src fileSpans.ByteCount.[0] tok st
         if initialTokens < tokCap && tok.Count.[0] >= tok.Kind.Length then
             Array.blit initial 0 st 0 st.Length
             sym.Ext.Diag.Used <- initialDiag
             tok <- tokenSoaCreate tokCap
-            lexAll src tok st
+            lexAll src fileSpans.ByteCount.[0] tok st
     // Dense expressions can allocate one row per token even without
     // whitespace. Retain the workspace for synthesized verification nodes.
     let tokens = tok.Count.[0]
@@ -2293,7 +2292,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     else
         parseFileWithSpansCoreSlice opts.CorePreludeLimit fileSpans opts.TrustedRt fileCnt src tok ast ex stk st
     let astCntAfterParse = (astStatedCount ast)
-    let exCntAfterParse = st.[stSlotIdx StateSlot.ExCnt]
+    let exCntAfterParse = (astStatedExCount ast)
     let tParse = if opts.ShowTimings then nowMs () else 0
     let eParse = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex
     sym.Raw.[tcFlagIdx TcFlagSlot.TargetIsFpga] <- if opts.TargetIsFpga then 1 else 0
@@ -2307,7 +2306,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let mutable mutSnap =
         if opts.AuditAstMutations then
             let curAst = (astStatedCount ast)
-            let curEx = st.[stSlotIdx StateSlot.ExCnt]
+            let curEx = (astStatedExCount ast)
             let pb : int array = Array.zeroCreate 256
             let pp : int array = Array.zeroCreate 1
             bufEmitStr pb pp "ast-mut-audit: stage=parse->checkFile astCnt="; bufEmitInt pb pp astCntAfterParse
@@ -2405,7 +2404,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         let userAstCnt = preparePhgAst src tok ast ex sym st
         if opts.AuditAstMutations then
             mutSnap <- astMutSnapshotDiff "preparePhgAst" mutSnap ast sym st
-        phgFreezeStated verifyFreezeNow ast ex sym st
+        phgFreezeStated tok fileSpans verifyFreezeNow ast ex sym st
         let phgN = (astStatedCount ast) + 1
         let obsMin = 4096
         let ctsMin = 2048
@@ -2424,7 +2423,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         if opts.AuditAstMutations then
             mutSnap <- astMutSnapshotDiff "buildPhgFromAst" mutSnap ast sym st
         if verifyFreezeNow then
-            let _ = verifyFreezeBarrier "buildPhgFromAst" ast ex sym form hasForm st
+            let _ = verifyFreezeBarrier "buildPhgFromAst" tok fileSpans ast ex sym form hasForm st
             ()
         tPhg <- if opts.ShowTimings then nowMs () else 0
         tCacheLoad <- tPhg
@@ -2462,7 +2461,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                 let fnCntSh = sym.Core.Fn.Used.[0]
                 let fnHasCheckSh : int array = Array.zeroCreate (if fnCntSh > 0 then fnCntSh else 1)
                 let obCntBeforeSh = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
-                let shardInput = shardProofInput opts src ast sym st phgObs obCntBeforeSh
+                let shardInput = shardProofInput opts src srcLen ast sym st phgObs obCntBeforeSh
                 let okV = mergeShardResultFile opts.VerifyShardPath opts.ShardIdx opts.ShardCnt shardInput obCntBeforeSh ast ex sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
                 if not okV then
                     sym.Journal.State.[7] <- 1
@@ -2472,7 +2471,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                 let fnCntSh = sym.Core.Fn.Used.[0]
                 let fnHasCheckSh : int array = Array.zeroCreate (if fnCntSh > 0 then fnCntSh else 1)
                 let obCntBeforeSh = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
-                let shardInput = shardProofInput opts src ast sym st phgObs obCntBeforeSh
+                let shardInput = shardProofInput opts src srcLen ast sym st phgObs obCntBeforeSh
                 let obPreCap = if opts.ShardIdx > 0 && obCntBeforeSh > 0 then (if obCntBeforeSh <= phgObs.Status.Length then obCntBeforeSh else phgObs.Status.Length) else 0
                 let obStatusBeforeSh : int array = Array.zeroCreate obPreCap
                 let mutable osbi = 0
@@ -2895,7 +2894,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
             if shOk && not fkOk then
                 reportOblDiagAt "CCS8488 [KernelProofRejected]: FormKernelDriver rejected verification" 0 1 (int DiagKind.KernelRejected) sym st
         if verifyFreezeNow then
-            let _ = verifyFreezeBarrier "verification" ast ex sym form hasForm st
+            let _ = verifyFreezeBarrier "verification" tok fileSpans ast ex sym form hasForm st
             ()
         tContracts <-if opts.ShowTimings then nowMs () else 0
         if opts.ShardCnt <= 1 || opts.ShardIdx = 0 then
@@ -2904,7 +2903,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         if opts.AuditAstMutations then
             mutSnap <- astMutSnapshotDiff "runNtuAnalysis" mutSnap ast sym st
         if verifyFreezeNow then
-            let _ = verifyFreezeBarrier "runNtuAnalysis" ast ex sym form hasForm st
+            let _ = verifyFreezeBarrier "runNtuAnalysis" tok fileSpans ast ex sym form hasForm st
             ()
         if not (phgFrontierClosed sym.Journal && phgDependenciesClosed sym.Journal) then
             Console.ewriteln "clef compile: PHG dependency frontier incomplete"
@@ -2922,7 +2921,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
             if ciW < opts.ShardPaths.Length then deleteFilePath opts.ShardPaths.[ciW]
             ciW <- ciW + 1
     elif verifyFreezeNow && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
-        phgFreezeStated true ast ex sym st
+        phgFreezeStated tok fileSpans true ast ex sym st
     let eCheck = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex - eParse
     if opts.ShadowKernel && not fkEmitted && (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && (st.[stSlotIdx StateSlot.ErrCnt] > 0 || st.[stSlotIdx StateSlot.ContractErr] > 0) then
         let (errVerdictK, errReasonK) = diagResolveKernelOutcome sym st phgHdr phgObs phgCts

@@ -24,7 +24,7 @@ let gpuIsErasedNodeKind (k: NodeKind) : bool =
     k = NodeKind.DeclRequireLet || k = NodeKind.DeclProveLet
 
 /// @spec-rule: rule.check.elided-gives-then-branch@0034, rule.enforcement.hybrid.proved.guard-elided@0013
-let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (out: int array) : int =
+let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (out: OutputBuffer) : int =
     if nid < 0 then
         gpuFailUnsupported "error[CCS8030] [TargetUnsupported]: --target gpu encountered an empty or invalid expression" st
         let v = freshSsa st
@@ -134,7 +134,8 @@ let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
 
 /// Stage 4 read-only GPU emitter (`Has_no_heap` strictly `Eager`) consuming `BackendEmitCtx` (`EmittedSoA` + 1-byte `Widths` + `BackendHostMeta`).
 /// @spec-rule: rule.contracts.erased-clauses-proof-only@0038, rule.section.per-target-context@0233
-let emitGpuFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitGpuFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
+    outputBufferReset out
     let _sFn = sym.Core.Fn
     if not (beRequiresStrictEager emitCtx) then
         Console.ewriteln "error[CCS8030] [TargetUnsupported]: --target gpu requires strictly Eager Has_no_heap BackendEmitCtx"
@@ -232,5 +233,5 @@ let emitGpuFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA
             fi <- fi + 1
         emitStr out st "}\n"
 
-let emitGpuFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitGpuFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     emitGpuFileWithCtx (backendEmitCtxEmpty true) src tok ast ex sym st out

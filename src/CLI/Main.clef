@@ -510,7 +510,7 @@ let mlirHasMcuUserHeapOp (buf: int array) (len: int) : bool =
 // =========================================================================
 
 /// @spec-rule: rule.interactive.one-native-pipeline@0209
-let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (target: CompileTarget) (emitIr: bool) (checkOnly: bool) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (out: int array) : int =
+let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (target: CompileTarget) (emitIr: bool) (checkOnly: bool) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array) (out: OutputBuffer) : int =
     let stProbe : int array = Array.zeroCreate 64
     let metaOut : int array = Array.zeroCreate 2
     let tyNameOut : string array = Array.zeroCreate 1
@@ -526,7 +526,7 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
         | _ -> emitNpuFile probe sym stProbe out
         if stProbe.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
         else
-            writeStdoutBytes out stProbe.[(stSlotIdx StateSlot.OutLen)]
+            writeStdoutBytes out.Data out.Used
             0
     else
         let st2 : int array = Array.zeroCreate 64
@@ -534,11 +534,11 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
         let runSrc = replEvalPrepareRun defsBuf defsLen valBuf valLen exprStr metaOut.[1] tyNameOut.[0] target emitIr tok ast ex stk sym strBuf st2 out statusOut
         if statusOut.[0] = 3 then
             emitJsirFile true runSrc tok ast ex sym strBuf st2 out
-            replFinishJsir out st2.[(stSlotIdx StateSlot.OutLen)] emitIr "clef_repl_eval.mjs"
+            replFinishJsir out.Data out.Used emitIr "clef_repl_eval.mjs"
         elif statusOut.[0] = 4 then
             let exePath = getTempPrefix (if isWindowsHost () then "clef_repl_eval.exe" else "clef_repl_eval.elf")
             let emptyL : string array = Array.zeroCreate 0
-            let lrc = lowerAndLinkHostCpu out st2.[(stSlotIdx StateSlot.OutLen)] exePath (getTempPrefix "clef_repl_tmp") "x86-64-v3" emptyL 0 emptyL 0
+            let lrc = lowerAndLinkHostCpu out.Data out.Used exePath (getTempPrefix "clef_repl_tmp") "x86-64-v3" emptyL 0 emptyL 0
             if lrc <> 0 then 1
             else replExecTempExe exePath
         else
@@ -557,18 +557,18 @@ let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (
         let tok = tokenSoaCreate 131072
         let ast = astSoaCreate 65536
         let ex : int array = Array.zeroCreate 262144
-        let stk : int array = Array.zeroCreate 65536
+        let stk = scratchStackCreate 65536
         let sym = symStoreCreate 0
         let strBuf : int array = Array.zeroCreate 262144
-        let out : int array = Array.zeroCreate 4194304
+        let out = outputBufferCreate 4194304
         let rc = replCheckScriptSrc src filePaths fileSpans target emitIr checkOnly tok ast ex stk sym strBuf st out
         if rc = 3 then
             emitJsirFile true src tok ast ex sym strBuf st out
-            replFinishJsir out st.[(stSlotIdx StateSlot.OutLen)] emitIr "clef_script_run.mjs"
+            replFinishJsir out.Data out.Used emitIr "clef_script_run.mjs"
         elif rc = 4 then
             let exePath = getTempPrefix (if isWindowsHost () then "clef_script_run.exe" else "clef_script_run.elf")
             let emptyL : string array = Array.zeroCreate 0
-            let lrc = lowerAndLinkHostCpu out st.[(stSlotIdx StateSlot.OutLen)] exePath (getTempPrefix "clef_script_tmp") "x86-64-v3" emptyL 0 emptyL 0
+            let lrc = lowerAndLinkHostCpu out.Data out.Used exePath (getTempPrefix "clef_script_tmp") "x86-64-v3" emptyL 0 emptyL 0
             if lrc <> 0 then 1
             else replExecTempExe exePath
         else
@@ -612,10 +612,10 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
         let tok = tokenSoaCreate 131072
         let ast = astSoaCreate 65536
         let ex : int array = Array.zeroCreate 262144
-        let stk : int array = Array.zeroCreate 65536
+        let stk = scratchStackCreate 65536
         let sym = symStoreCreate 0
         let strBuf : int array = Array.zeroCreate 262144
-        let out : int array = Array.zeroCreate 4194304
+        let out = outputBufferCreate 4194304
         replEvalExpr defsBuf 0 valBuf 0 evalExpr target emitIr checkOnly tok ast ex stk sym strBuf out
     elif scriptPath.Length > 0 then
         runClefxScript scriptPath target emitIr checkOnly
@@ -627,10 +627,10 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
         let tok = tokenSoaCreate 131072
         let ast = astSoaCreate 65536
         let ex : int array = Array.zeroCreate 262144
-        let stk : int array = Array.zeroCreate 65536
+        let stk = scratchStackCreate 65536
         let sym = symStoreCreate 0
         let strBuf : int array = Array.zeroCreate 262144
-        let out : int array = Array.zeroCreate 4194304
+        let out = outputBufferCreate 4194304
         let one : int array = Array.zeroCreate 1
         let lineBuf : int array = Array.zeroCreate 16384
         let lineOut : string array = Array.zeroCreate 1
@@ -973,7 +973,7 @@ let settingLocation (path: string) (section: string) (key: string) : string =
     else
         let state : int array = Array.zeroCreate 64
         let buf = readFileBytes path state
-        let n = min buf.Length (max 0 state.[stSlotIdx StateSlot.SrcLen])
+        let n = min buf.Length (max 0 buf.Length)
         let header = String.concat2 "[" (String.concat2 section "]")
         let full = String.concat2 section (String.concat2 "." key)
         let mutable active = false
@@ -1651,8 +1651,8 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 Console.ewriteln (String.concat2 "clef compile: failed to read input: " inPath)
             1
         else
-            let fileCnt = st.[(stSlotIdx StateSlot.FileCnt)]
-            let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
+            let fileCnt = fileSpans.Used.[0]
+            let srcLen = fileSpans.ByteCount.[0]
             let linkLibCnt = if linkCounts.[0] >= 0 && linkCounts.[0] <= linkLibs.Length then linkCounts.[0] else 0
             let linkArchCnt = if linkCounts.[1] >= 0 && linkCounts.[1] <= linkArchs.Length then linkCounts.[1] else 0
             let effEmitIr = emitIr || (not checkOnly && (outPath.Length = 0 || strEndsWith outPath ".mlir"))
@@ -1695,12 +1695,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     let ab = String.toBytes ap
                     linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 ab 0 ab.Length) * 1099511628211
                     aSt.[(stSlotIdx StateSlot.ErrCnt)] <- 0
-                    aSt.[(stSlotIdx StateSlot.SrcLen)] <- 0
                     let aBytes = readFileBytes ap aSt
                     if aSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                         linkArchMissing <- true
                     else
-                        let aLen = aSt.[(stSlotIdx StateSlot.SrcLen)]
+                        let aLen = aBytes.Length
                         let safeALen = if aLen < 0 then 0 elif aLen <= aBytes.Length then aLen else aBytes.Length
                         linkCpuSalt <- ((linkCpuSalt ^^^ safeALen) ^^^ phg4Fnv1a64 aBytes 0 safeALen) * 1099511628211
                     aiH <- aiH + 1
@@ -1738,12 +1737,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     let em = String.toBytes exportModName
                     linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 em 0 em.Length) * 1099511628211
                     aSt.[(stSlotIdx StateSlot.ErrCnt)] <- 0
-                    aSt.[(stSlotIdx StateSlot.SrcLen)] <- 0
                     let eBytes = readFileBytes exportBarePath aSt
                     if aSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                         linkArchMissing <- true
                     else
-                        let eLen = aSt.[(stSlotIdx StateSlot.SrcLen)]
+                        let eLen = eBytes.Length
                         let safeELen = if eLen < 0 then 0 elif eLen <= eBytes.Length then eLen else eBytes.Length
                         linkCpuSalt <- ((linkCpuSalt ^^^ safeELen) ^^^ phg4Fnv1a64 eBytes 0 safeELen) * 1099511628211
             let rawSourceHash = if noCache then 0 else computeSourceBundleHash src srcLen filePaths fileSpans fileCnt st.[(stSlotIdx StateSlot.WordSize)] tKey
@@ -2034,7 +2032,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         if target = CompileTarget.Jsir then (if srcLen * 32 > 2097152 then srcLen * 32 else 2097152)
                         elif srcLen * 12 > 1048576 then srcLen * 12
                         else 1048576
-                    let out : int array = Array.zeroCreate (max 0 outCap)
+                    let out = outputBufferCreate (max 0 outCap)
                     let preEmitSnap =
                         if auditAstMutations then astMutSnapshotCapture ast sym st
                         else astMutSnapshotEmpty ()
@@ -2045,35 +2043,35 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
                             elif emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 if outPath.Length > 0 then
-                                    if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
+                                    if writeFileBytes outPath out.Data out.Used <> 0 then 1 else 0
                                 else
-                                    writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
+                                    writeStdoutBytes out.Data out.Used
                                     0
                             else
-                                lowerJsirToJs out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_jsir")
+                                lowerJsirToJs out.Data out.Used outPath (getTempPrefix "clef_jsir")
                         | CompileTarget.Gpu ->
                             emitGpuFileWithCtx emitCtx src tok ast ex sym st out
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
                             elif outPath.Length > 0 then
-                                if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
+                                if writeFileBytes outPath out.Data out.Used <> 0 then 1 else 0
                             else
-                                writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
+                                writeStdoutBytes out.Data out.Used
                                 0
                         | CompileTarget.Fpga ->
                             emitFpgaFileWithCtx emitCtx src tok ast ex sym st phgNodes out
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
                             elif outPath.Length > 0 then
-                                if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
+                                if writeFileBytes outPath out.Data out.Used <> 0 then 1 else 0
                             else
-                                writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
+                                writeStdoutBytes out.Data out.Used
                                 0
                         | CompileTarget.Npu ->
                             emitNpuFileWithCtx emitCtx src sym st out
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
                             elif outPath.Length > 0 then
-                                if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
+                                if writeFileBytes outPath out.Data out.Used <> 0 then 1 else 0
                             else
-                                writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
+                                writeStdoutBytes out.Data out.Used
                                 0
                         | CompileTarget.Invalid -> 2
                         | CompileTarget.Mcu | CompileTarget.Wasm ->
@@ -2081,24 +2079,24 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                                 Console.ewriteln (String.concat2 "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind for --target " (targetDisplayName target))
                                 1
-                            elif target = CompileTarget.Mcu && mlirHasMcuUserHeapOp out st.[(stSlotIdx StateSlot.OutLen)] then
+                            elif target = CompileTarget.Mcu && mlirHasMcuUserHeapOp out.Data out.Used then
                                 Console.ewriteln "error[CLEF7027] [RegionEscapesLifetime]: dynamic heap allocation is unavailable on freestanding no-heap target 'mcu' (CCS8030); use a stack-promoted fixed-size buffer or an explicit Arena."
                                 1
                             elif emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 if outPath.Length > 0 then
-                                    if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
+                                    if writeFileBytes outPath out.Data out.Used <> 0 then 1 else 0
                                 else
-                                    writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
+                                    writeStdoutBytes out.Data out.Used
                                     0
                             else
-                                let len = st.[(stSlotIdx StateSlot.OutLen)]
-                                if len < 0 || len > out.Length then
+                                let len = out.Used
+                                if len < 0 || len > out.Data.Length then
                                     Console.ewriteln "clef compile: invalid Alex output length"
                                     1
                                 elif target = CompileTarget.Wasm then
-                                    lowerToWasmWithCtx emitCtx out len outPath (getTempPrefix "clef_wasm") src sym st
+                                    lowerToWasmWithCtx emitCtx out.Data len outPath (getTempPrefix "clef_wasm") src sym st
                                 else
-                                    lowerToArmMcuObjWithCtx emitCtx out len outPath (getTempPrefix "clef_mcu") effCpu
+                                    lowerToArmMcuObjWithCtx emitCtx out.Data len outPath (getTempPrefix "clef_mcu") effCpu
                         | CompileTarget.Cpu ->
                             if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 emitFileWithCtx emitCtx src tok ast ex stk sym strBuf st phgNodes out
@@ -2106,9 +2104,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                     Console.ewriteln "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind"
                                     1
                                 elif outPath.Length > 0 then
-                                    if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
+                                    if writeFileBytes outPath out.Data out.Used <> 0 then 1 else 0
                                 else
-                                    writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
+                                    writeStdoutBytes out.Data out.Used
                                     0
                             elif fileCnt <= 1 || fileCnt > 2048 || fileCnt > fileSpans.Start.Length || fileCnt > fileSpans.End.Length then
                                 emitFileWithCtx emitCtx src tok ast ex stk sym strBuf st phgNodes out
@@ -2126,7 +2124,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                           Soname = soname
                                           VersionScript = versionScript
                                           DefFile = defFile }
-                                    lowerAndLinkHostCpuWithConfig out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_build") linkCfg1
+                                    lowerAndLinkHostCpuWithConfig out.Data out.Used outPath (getTempPrefix "clef_build") linkCfg1
                             else
                                 let linkCfg : HostLinkConfig =
                                     { TargetCpu = effCpu
@@ -2144,7 +2142,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         ()
                     let mutable finalRc = rc
                     if (verifyFreeze || auditAstMutations) && finalRc = 0 then
-                        if not (verifyFreezeBarrier "backend-emit" ast ex sym fe.Form fe.HasForm st) then
+                        if not (verifyFreezeBarrier "backend-emit" tok fileSpans ast ex sym fe.Form fe.HasForm st) then
                             finalRc <- 1
                     if finalRc = 0 && not noCache && not emergencySkipProofs && linkMode = 0 && exportBarePath.Length = 0 && sym.Ext.Diag.Used = 0 then
                         saveCompileCache input cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
@@ -2645,7 +2643,7 @@ let cmdTestDoc (rawPath: string) : int =
             Console.ewriteln (String.concat2 "clef test --doc: failed to read " target)
             1
         else
-            let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
+            let srcLen = fileSpans.ByteCount.[0]
             let entries = docEntrySoaCreate ()
             let textBuf : int array = Array.zeroCreate 262144
             let tpos : int array = Array.zeroCreate 1
@@ -2731,7 +2729,7 @@ let cmdTestDoc (rawPath: string) : int =
                             if crc = 0 then
                                 let ost : int array = Array.zeroCreate 64
                                 let oBytes = readFileBytes tmpOut ost
-                                let oStr = bufToString oBytes ost.[(stSlotIdx StateSlot.SrcLen)]
+                                let oStr = bufToString oBytes oBytes.Length
                                 // Non-vacuous proof check: ok:true, violated:0, refuted:0, unsettled:0, and proved > 0
                                 ok <- strContains oStr "\"ok\":true" &&
                                       strContains oStr "\"violated\":0" &&
@@ -2749,7 +2747,7 @@ let cmdTestDoc (rawPath: string) : int =
                                     let expCode = sliceStr codeBuf expOff expLen
                                     let ost : int array = Array.zeroCreate 64
                                     let oBytes = readFileBytes tmpOut ost
-                                    let oStr = bufToString oBytes ost.[(stSlotIdx StateSlot.SrcLen)]
+                                    let oStr = bufToString oBytes oBytes.Length
                                     ok <- strContains oStr expCode
                         let _ = c_unlink tmpClef
                         let _ = c_unlink tmpOut
@@ -2823,7 +2821,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
         else
             let outBuf : int array = Array.zeroCreate 65536
             let outPos : int array = Array.zeroCreate 1
-            let breaks = docDiffJson b1 st1.[(stSlotIdx StateSlot.SrcLen)] b2 st2.[(stSlotIdx StateSlot.SrcLen)] outBuf outPos
+            let breaks = docDiffJson b1 b1.Length b2 b2.Length outBuf outPos
             writeStdoutBytes outBuf outPos.[0]
             if breaks = 0 then 0 else 1
     else
@@ -2854,8 +2852,8 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                 Console.ewriteln (String.concat2 "clef doc: failed to read " target)
                 1
             else
-                let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
-                let docFileCnt = st.[(stSlotIdx StateSlot.FileCnt)]
+                let srcLen = fileSpans.ByteCount.[0]
+                let docFileCnt = fileSpans.Used.[0]
                 let docRtTrust : int array = Array.zeroCreate (if docFileCnt > 0 then docFileCnt else 1)
                 if docFileCnt > 0 && docFileCnt <= filePaths.Length && docFileCnt <= docRtTrust.Length then
                     hostFillRuntimeTrust filePaths docFileCnt docRtTrust

@@ -86,7 +86,7 @@ let cmdFarscape (argv: string array) (startIdx: int) : int =
             Console.ewriteln "clef farscape: failed to read overlay file"
             1
         else
-            let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
+            let n = src.Length
             let startPos = if n >= 3 && src.[0] = 239 && src.[1] = 187 && src.[2] = 191 then 3 else 0
             let mutable modName = "Generated.Bindings"
             let mutable libName = "c"
@@ -225,9 +225,9 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
             Console.ewriteln "clef phg: failed to read input file"
             1
         else
-            let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
+            let srcLen = fileSpans.ByteCount.[0]
             let isV4Mode = useV4 || strEndsWith outPath ".fphgidx"
-            let fileCnt = st.[stSlotIdx StateSlot.FileCnt]
+            let fileCnt = fileSpans.Used.[0]
             let trust : int array = Array.zeroCreate (if fileCnt > 0 then fileCnt else 1)
             if fileCnt > 0 && fileCnt <= filePaths.Length && fileCnt <= trust.Length then
                 hostFillRuntimeTrust filePaths fileCnt trust

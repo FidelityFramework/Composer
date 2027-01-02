@@ -138,7 +138,7 @@ let cacheBytesEqual (a: int array) (offset: int) (b: int array) (start: int) (co
 let verifyCachedGraph (path: string) (size: int) (fp: int) (digest: int) : bool =
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes path rSt
-    rSt.[stSlotIdx StateSlot.ErrCnt] = 0 && rSt.[stSlotIdx StateSlot.SrcLen] = size &&
+    rSt.[stSlotIdx StateSlot.ErrCnt] = 0 && buf.Length = size &&
     size >= FPHG4_HEADER_BYTES && size <= buf.Length && phg4ReadI32LE buf 52 = size &&
     phg4Fnv1a64 buf 0 size = digest && verifyFphgIdx4 buf size fp = 1
 
@@ -207,7 +207,7 @@ let readCacheEnvelope (input: int array) (path: string) (compilerHash: int) (sou
     require (metaOut.Length >= 6 && statsOut.Length >= 28)
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes path rSt
-    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || rSt.[(stSlotIdx StateSlot.SrcLen)] <> input.Length || input.Length < CLEF_CAC_BYTES || buf.Length < input.Length then false
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || buf.Length <> input.Length || input.Length < CLEF_CAC_BYTES || buf.Length < input.Length then false
     elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
          buf.[4] <> 67 || buf.[5] <> 65 || buf.[6] <> 67 || buf.[7] <> 51 then false
     else
@@ -236,9 +236,9 @@ let copyFileAndHash (srcPath: string) (dstPath: string) (outMeta: int array) : b
     require (outMeta.Length >= 2)
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes srcPath rSt
-    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || rSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then false
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || buf.Length <= 0 then false
     else
-        let len = rSt.[(stSlotIdx StateSlot.SrcLen)]
+        let len = buf.Length
         let h = phg4Fnv1a64 buf 0 len
         if writeFileBytes dstPath buf len = 0 then
             outMeta.[0] <- len
@@ -249,7 +249,7 @@ let copyFileAndHash (srcPath: string) (dstPath: string) (outMeta: int array) : b
 let copyFileVerified (srcPath: string) (dstPath: string) (expectedLen: int) (expectedHash: int) : bool =
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes srcPath rSt
-    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || rSt.[(stSlotIdx StateSlot.SrcLen)] <> expectedLen || expectedLen <= 0 then false
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || buf.Length <> expectedLen || expectedLen <= 0 then false
     elif phg4Fnv1a64 buf 0 expectedLen <> expectedHash then false
     else writeFileBytes dstPath buf expectedLen = 0
 
@@ -336,7 +336,7 @@ let tryLoadFileTokCache (src: int array) (path: string) (compilerHash: int) (fil
     require (fStart >= 0 && fEnd >= fStart)
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes path rSt
-    let len = rSt.[(stSlotIdx StateSlot.SrcLen)]
+    let len = buf.Length
     if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || len < CLEF_TOK_HDR_BYTES + 8 || len > buf.Length then false
     elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
          buf.[4] <> 84 || buf.[5] <> 79 || buf.[6] <> 75 || buf.[7] <> 50 then false
@@ -379,13 +379,13 @@ let tryLoadFileTokCache (src: int array) (path: string) (compilerHash: int) (fil
 
 let lexWithFileCache (src: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (cacheDir: string) (compilerHash: int) (noCache: bool) (tok: TokenSoA) (st: int array) : unit =
     require (fileCnt >= 0 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length)
-    let rawSrcLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let rawSrcLen = fileSpans.ByteCount.[0]
     let safeSrcLen =
         if rawSrcLen < 0 then 0
         elif rawSrcLen <= src.Length then rawSrcLen
         else src.Length
     if noCache || fileCnt <= 1 || cacheDir.Length = 0 then
-        lexAll src tok st
+        lexAll src fileSpans.ByteCount.[0] tok st
     else
         ensureDirRecursive cacheDir
         tok.Count.[0] <- 0

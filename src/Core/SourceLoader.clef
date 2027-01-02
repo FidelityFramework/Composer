@@ -197,8 +197,8 @@ let rfc0007SoaStdlibPrelude () : string =
 /// Prepends `preLen` bytes (`diskBytes` when `useDisk`, else the ASCII `pre` text) as file 0 labelled `srcLabel`,
 /// shifting existing file spans by the slice length plus one separating newline.
 let prependSourceSlice (buf: int array) (diskBytes: int array) (useDisk: bool) (pre: string) (preLen: int) (srcLabel: string) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
-    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
-    let curFiles = st.[(stSlotIdx StateSlot.FileCnt)]
+    let curLen = fileSpans.ByteCount.[0]
+    let curFiles = fileSpans.Used.[0]
     let effPreLen = if useDisk && preLen > 0 then preLen else pre.Length
     if curLen < 0 || curLen > buf.Length then buf
     else
@@ -231,8 +231,8 @@ let prependSourceSlice (buf: int array) (diskBytes: int array) (useDisk: bool) (
             filePaths.[0] <- srcLabel
             fileSpans.Start.[0] <- { Pos = 0 }
             fileSpans.End.[0] <- sourceOffset effPreLen
-        st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
-        st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
+        fileSpans.ByteCount.[0] <- shift + curLen
+        fileSpans.Used.[0] <- if fc > 0 then fc + 1 else 1
         outBuf
 
 /// Reads `<Clef.Core>/fileName` (BOM/shebang stripped); returns an empty array when the core directory or file is absent.
@@ -244,9 +244,9 @@ let readClefCoreFile (fileName: string) (lenOut: int array) : int array =
     if diskPath.Length > 0 && hostFileExists diskPath then
         let dSt : int array = Array.zeroCreate 64
         let loaded = readFileBytes diskPath dSt
-        if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && dSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
-            stripBomAndShebang loaded dSt.[(stSlotIdx StateSlot.SrcLen)]
-            lenOut.[0] <- dSt.[(stSlotIdx StateSlot.SrcLen)]
+        if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && loaded.Length > 0 then
+            stripBomAndShebang loaded loaded.Length
+            lenOut.[0] <- loaded.Length
             loaded
         else
             let empty : int array = Array.zeroCreate 0
@@ -356,7 +356,7 @@ let bufDeclaresModule (buf: int array) (len: int) (modName: string) : bool =
         found
 
 let maybePrependSoaStdlib (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
-    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let curLen = fileSpans.ByteCount.[0]
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
     elif (bufContainsCodeAsciiLit buf curLen "View.sameLength" false || bufContainsCodeAsciiLit buf curLen "View.disjointAll" false || bufContainsCodeAsciiLit buf curLen "StructOfArrays." false) && not (bufDeclaresModule buf curLen "StructOfArrays") then
         let lenOut : int array = Array.zeroCreate 1
@@ -462,8 +462,8 @@ let needsWave4APrelude (buf: int array) (curLen: int) : bool =
         || bufContainsAsciiLit buf curLen "View.forall"
 
 let maybePrependWave4APrelude (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
-    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
-    let curFiles = st.[(stSlotIdx StateSlot.FileCnt)]
+    let curLen = fileSpans.ByteCount.[0]
+    let curFiles = fileSpans.Used.[0]
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
     elif needsWave4APrelude buf curLen then
         let coreDir = hostResolveClefCoreDir ()
@@ -471,7 +471,7 @@ let maybePrependWave4APrelude (buf: int array) (filePaths: string array) (fileSp
         if diskPath.Length > 0 && hostFileExists diskPath then
             let dSt : int array = Array.zeroCreate 64
             let loaded = readFileBytes diskPath dSt
-            let preLen = dSt.[(stSlotIdx StateSlot.SrcLen)]
+            let preLen = loaded.Length
             if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && preLen > 0 && preLen <= loaded.Length then
                 stripBomAndShebang loaded preLen
                 let outBuf : int array = Array.zeroCreate (preLen + curLen + 4)
@@ -493,8 +493,8 @@ let maybePrependWave4APrelude (buf: int array) (filePaths: string array) (fileSp
                     filePaths.[0] <- diskPath
                     fileSpans.Start.[0] <- { Pos = 0 }
                     fileSpans.End.[0] <- sourceOffset preLen
-                st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
-                st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
+                fileSpans.ByteCount.[0] <- shift + curLen
+                fileSpans.Used.[0] <- if fc > 0 then fc + 1 else 1
                 outBuf
             else buf
         else buf
@@ -544,8 +544,8 @@ let needsWave4BPrelude (buf: int array) (curLen: int) : bool =
         || bufContainsWordPrefixLit buf curLen "ReplayEventKind"
 
 let maybePrependWave4BPrelude (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
-    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
-    let curFiles = st.[(stSlotIdx StateSlot.FileCnt)]
+    let curLen = fileSpans.ByteCount.[0]
+    let curFiles = fileSpans.Used.[0]
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
     elif needsWave4BPrelude buf curLen then
         let coreDir = hostResolveClefCoreDir ()
@@ -553,7 +553,7 @@ let maybePrependWave4BPrelude (buf: int array) (filePaths: string array) (fileSp
         if diskPath.Length > 0 && hostFileExists diskPath then
             let dSt : int array = Array.zeroCreate 64
             let loaded = readFileBytes diskPath dSt
-            let preLen = dSt.[(stSlotIdx StateSlot.SrcLen)]
+            let preLen = loaded.Length
             if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && preLen > 0 && preLen <= loaded.Length then
                 stripBomAndShebang loaded preLen
                 let outBuf : int array = Array.zeroCreate (preLen + curLen + 4)
@@ -575,8 +575,8 @@ let maybePrependWave4BPrelude (buf: int array) (filePaths: string array) (fileSp
                     filePaths.[0] <- diskPath
                     fileSpans.Start.[0] <- { Pos = 0 }
                     fileSpans.End.[0] <- sourceOffset preLen
-                st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
-                st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
+                fileSpans.ByteCount.[0] <- shift + curLen
+                fileSpans.Used.[0] <- if fc > 0 then fc + 1 else 1
                 outBuf
             else buf
         else buf
@@ -601,8 +601,8 @@ let needsWave4CPrelude (buf: int array) (curLen: int) : bool =
         || bufContainsWordPrefixLit buf curLen "GpuSpace."
 
 let maybePrependWave4CPrelude (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
-    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
-    let curFiles = st.[(stSlotIdx StateSlot.FileCnt)]
+    let curLen = fileSpans.ByteCount.[0]
+    let curFiles = fileSpans.Used.[0]
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
     elif needsWave4CPrelude buf curLen then
         let coreDir = hostResolveClefCoreDir ()
@@ -610,7 +610,7 @@ let maybePrependWave4CPrelude (buf: int array) (filePaths: string array) (fileSp
         if diskPath.Length > 0 && hostFileExists diskPath then
             let dSt : int array = Array.zeroCreate 64
             let loaded = readFileBytes diskPath dSt
-            let preLen = dSt.[(stSlotIdx StateSlot.SrcLen)]
+            let preLen = loaded.Length
             if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && preLen > 0 && preLen <= loaded.Length then
                 stripBomAndShebang loaded preLen
                 let outBuf : int array = Array.zeroCreate (preLen + curLen + 4)
@@ -632,8 +632,8 @@ let maybePrependWave4CPrelude (buf: int array) (filePaths: string array) (fileSp
                     filePaths.[0] <- diskPath
                     fileSpans.Start.[0] <- { Pos = 0 }
                     fileSpans.End.[0] <- sourceOffset preLen
-                st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
-                st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
+                fileSpans.ByteCount.[0] <- shift + curLen
+                fileSpans.Used.[0] <- if fc > 0 then fc + 1 else 1
                 outBuf
             else buf
         else buf
@@ -682,8 +682,8 @@ let needsWave4DPrelude (buf: int array) (curLen: int) : bool =
         || bufContainsWordPrefixLit buf curLen "DurabilityCap."
 
 let maybePrependWave4DPrelude (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
-    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
-    let curFiles = st.[(stSlotIdx StateSlot.FileCnt)]
+    let curLen = fileSpans.ByteCount.[0]
+    let curFiles = fileSpans.Used.[0]
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
     elif needsWave4DPrelude buf curLen then
         let coreDir = hostResolveClefCoreDir ()
@@ -691,7 +691,7 @@ let maybePrependWave4DPrelude (buf: int array) (filePaths: string array) (fileSp
         if diskPath.Length > 0 && hostFileExists diskPath then
             let dSt : int array = Array.zeroCreate 64
             let loaded = readFileBytes diskPath dSt
-            let preLen = dSt.[(stSlotIdx StateSlot.SrcLen)]
+            let preLen = loaded.Length
             if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && preLen > 0 && preLen <= loaded.Length then
                 stripBomAndShebang loaded preLen
                 let outBuf : int array = Array.zeroCreate (preLen + curLen + 4)
@@ -713,8 +713,8 @@ let maybePrependWave4DPrelude (buf: int array) (filePaths: string array) (fileSp
                     filePaths.[0] <- diskPath
                     fileSpans.Start.[0] <- { Pos = 0 }
                     fileSpans.End.[0] <- sourceOffset preLen
-                st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
-                st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
+                fileSpans.ByteCount.[0] <- shift + curLen
+                fileSpans.Used.[0] <- if fc > 0 then fc + 1 else 1
                 outBuf
             else buf
         else buf
@@ -728,8 +728,8 @@ let reactorsPreludeFile () : string = "Reactors.clef"
 
 /// True iff the source names prelude module `Clef.Core.<modLeaf>` in code (ignoring comments and string literals) and
 /// does not itself define it.
-let namesCoreModule (modLeaf: string) (buf: int array) (st: int array) : bool =
-    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
+let namesCoreModule (modLeaf: string) (buf: int array) (fileSpans: FileSpanSoA) : bool =
+    let curLen = fileSpans.ByteCount.[0]
     let modName = String.concat2 "Clef.Core." modLeaf
     curLen > 0 && curLen <= buf.Length && bufContainsCodeAsciiLit buf curLen modName true && not (bufDeclaresModule buf curLen modName)
 
@@ -742,16 +742,16 @@ let prependCoreFile (fileName: string) (buf: int array) (filePaths: string array
         prependSourceSlice buf diskBytes true "" lenOut.[0] label filePaths fileSpans st
 
 let maybePrependCoreModule (modLeaf: string) (fileName: string) (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
-    if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && namesCoreModule modLeaf buf st then
+    if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && namesCoreModule modLeaf buf fileSpans then
         prependCoreFile fileName buf filePaths fileSpans st
     else buf
 
 /// Actor deadlines use `Clef.SI.ms`. Keep the same source order as Clef.Core.fidproj when loading Actors alone.
 /// @spec-rule: rule.module.strict-file-order@0160, rule.measure.name-defined@0127
 let maybePrependActorsStdlib (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
-    let originalLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let originalLen = fileSpans.ByteCount.[0]
     let withActors = maybePrependCoreModule "Actors" (actorsPreludeFile ()) buf filePaths fileSpans st
-    if st.[(stSlotIdx StateSlot.SrcLen)] > originalLen && not (bufDeclaresModule buf originalLen "Clef.SI") then
+    if fileSpans.ByteCount.[0] > originalLen && not (bufDeclaresModule buf originalLen "Clef.SI") then
         prependCoreFile "SI.clef" withActors filePaths fileSpans st
     else withActors
 
@@ -770,7 +770,7 @@ let maybePrependCoreStdlib (buf: int array) (filePaths: string array) (fileSpans
     let withW4a = maybePrependWave4APrelude withSoa filePaths fileSpans st
     let withW4b = maybePrependWave4BPrelude withW4a filePaths fileSpans st
     let withW4c = maybePrependWave4CPrelude withW4b filePaths fileSpans st
-    let usesActorPreludes = namesCoreModule "Actors" withW4c st || namesCoreModule "Reactors" withW4c st
+    let usesActorPreludes = namesCoreModule "Actors" withW4c fileSpans || namesCoreModule "Reactors" withW4c fileSpans
     let withW4d = if usesActorPreludes then withW4c else maybePrependWave4DPrelude withW4c filePaths fileSpans st
     let withReactors = maybePrependReactorsStdlib withW4d filePaths fileSpans st
     maybePrependActorsStdlib withReactors filePaths fileSpans st
@@ -800,12 +800,13 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
     if not (strEndsWith inPath ".fidproj") then
         let buf = readFileBytes inPath st
         if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-            stripBomAndShebang buf st.[(stSlotIdx StateSlot.SrcLen)]
-            st.[(stSlotIdx StateSlot.FileCnt)] <- 1
+            stripBomAndShebang buf buf.Length
             if filePaths.Length > 0 then
                 filePaths.[0] <- inPath
                 fileSpans.Start.[0] <- { Pos = 0 }
-                fileSpans.End.[0] <- sourceOffset st.[(stSlotIdx StateSlot.SrcLen)]
+                fileSpans.End.[0] <- sourceOffset buf.Length
+                fileSpans.Used.[0] <- 1
+            fileSpans.ByteCount.[0] <- buf.Length
         maybePrependCoreStdlib buf filePaths fileSpans st
     else
         let visPaths : string array = Array.zeroCreate 256
@@ -847,7 +848,7 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
                         Console.ewriteln (String.concat2 "clef: failed to read source file: " srcPaths.[fi])
                         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                     else
-                        let flen = fSt.[(stSlotIdx StateSlot.SrcLen)]
+                        let flen = fBytes.Length
                         stripBomAndShebang fBytes flen
                         if fi > 0 then
                             combined.[cLen] <- 10
@@ -867,8 +868,8 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
                     let empty : int array = Array.zeroCreate 0
                     empty
                 else
-                    st.[(stSlotIdx StateSlot.SrcLen)] <- cLen
-                    st.[(stSlotIdx StateSlot.FileCnt)] <- fileCount
+                    fileSpans.ByteCount.[0] <- cLen
+                    fileSpans.Used.[0] <- fileCount
                     maybePrependCoreStdlib combined filePaths fileSpans st
 
 let loadSingleOrFidproj (inPath: string) (st: int array) : int array =

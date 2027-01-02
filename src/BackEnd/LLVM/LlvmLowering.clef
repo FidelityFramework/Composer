@@ -774,7 +774,7 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (armTriple: string) : int
     let is32 = armTriple.Length > 0
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
-    let size = rSt.[stSlotIdx StateSlot.SrcLen]
+    let size = raw.Length
     if rSt.[stSlotIdx StateSlot.ErrCnt] <> 0 || size < 0 || size > raw.Length then -1
     else
         let n = bindHostImports raw size false
@@ -934,7 +934,7 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (armTriple: string) : int
 let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
-    let size = rSt.[stSlotIdx StateSlot.SrcLen]
+    let size = raw.Length
     if rSt.[stSlotIdx StateSlot.ErrCnt] <> 0 || size < 0 || size > raw.Length then -1
     else
         let n = bindHostImports raw size true
@@ -1202,7 +1202,7 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
 let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
-    let size = rSt.[stSlotIdx StateSlot.SrcLen]
+    let size = raw.Length
     if rSt.[stSlotIdx StateSlot.ErrCnt] <> 0 || size < 0 || size > raw.Length then -1
     else
         let n = bindHostImports raw size isWin

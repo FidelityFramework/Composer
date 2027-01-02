@@ -727,8 +727,8 @@ let compileDirtyCgusParallel (jobMlirPaths: string array) (jobObjPaths: string a
 
 let compileAndLinkMultiFileCgus
     (emitCtx: BackendEmitCtx)
-    (fileCnt: int) (fileSpans: FileSpanSoA) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
-    (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array)
+    (fileCnt: int) (fileSpans: FileSpanSoA) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack)
+    (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer)
     (noCache: bool) (cacheDir: string) (compilerHash: int) (tKey: int) (outPath: string) (linkCfg: HostLinkConfig)
     (showTimings: bool) (tStart: int) (tLoad: int) (tPreLex: int) (tLex: int) (tParse: int) (tCheck: int) (tPhg: int) (tCacheLoad: int) (tContracts: int) (tNtu: int) : int =
     require (fileCnt > 1 && fileCnt <= 2048 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length && linkCfg.LibCnt >= 0 && linkCfg.LibCnt <= linkCfg.Libs.Length && linkCfg.ArchCnt >= 0 && linkCfg.ArchCnt <= linkCfg.Archs.Length)
@@ -748,7 +748,7 @@ let compileAndLinkMultiFileCgus
     let externCnt = if externCntOut.[0] >= 0 then externCntOut.[0] else 0
     let rtCgu = if externCntOut.[1] >= 0 && externCntOut.[1] < maxCgus then externCntOut.[1] else fileCnt
     let strCntNow = sym.Core.Str.Used
-    let mpCntRaw = sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT]
+    let mpCntRaw = sym.Work.MatchPlan.Used
     let mpCapNow = if mpCntRaw > 0 then mpCntRaw else 1
     let sigCntNow = sym.Core.FnSig.Used
     let usedStr : int array = Array.zeroCreate (if strCntNow > 0 then strCntNow else 1)
@@ -783,17 +783,17 @@ let compileAndLinkMultiFileCgus
             Console.ewriteln "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind"
             cguRc <- 1
         elif emitted > 0 then
-            let rawMlirLen = st.[(stSlotIdx StateSlot.OutLen)]
+            let rawMlirLen = out.Used
             let mlirLen =
                 if rawMlirLen < 0 then 0
-                elif rawMlirLen <= out.Length then rawMlirLen
-                else out.Length
+                elif rawMlirLen <= out.Data.Length then rawMlirLen
+                else out.Data.Length
             let isRtCgu = cguIdx = rtCgu
             let tmpPrefix = getTempPrefix (String.concat2 "clef_cgu_" (Format.int cguIdx))
             let isPic = linkCfg.LinkMode <> 0
             let objPath =
                 if not noCache then
-                    let mlirHash = phg4Fnv1a64 out 0 mlirLen
+                    let mlirHash = phg4Fnv1a64 out.Data 0 mlirLen
                     let rtSalt = (if isRtCgu then 918273645 else 135792468) + (if isPic then 271828183 else 0)
                     let cguKey = (((mlirHash ^^^ (compilerHash * 1099511628211)) ^^^ ((tKey * 37 + mlirLen * 131 + rtSalt) * 1099511628211)) ^^^ cpuHash) * 1099511628211
                     joinNormPath cacheDir (String.concat2 "cgu_" (String.concat2 (phgHex64 cguKey) objExt))
@@ -802,7 +802,7 @@ let compileAndLinkMultiFileCgus
             let needBuild = noCache || not (cachedObjReady objPath)
             if needBuild then
                 let mlirPath = String.concat2 tmpPrefix ".mlir"
-                if writeFileBytes mlirPath out mlirLen <> 0 then
+                if writeFileBytes mlirPath out.Data mlirLen <> 0 then
                     Console.ewriteln "clef: failed to write intermediate CGU MLIR"
                     cguRc <- 1
                 elif dirtyCnt < maxCgus then

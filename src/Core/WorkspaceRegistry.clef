@@ -212,7 +212,7 @@ let wsSha256PackageTree (projPath: string) : string =
     let normProj = normalizePath projPath
     let pSt : int array = Array.zeroCreate 64
     let projBytes = readFileBytes normProj pSt
-    let projLen = pSt.[stSlotIdx StateSlot.SrcLen]
+    let projLen = projBytes.Length
     if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || projLen <= 0 || projLen > projBytes.Length then ""
     else
         // Keep exact raw bytes for SHA-256; parse on a copy with BOM stripped
@@ -268,7 +268,7 @@ let wsSha256PackageTree (projPath: string) : string =
                 if fSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                     ok <- false
                 else
-                    let flen = fSt.[(stSlotIdx StateSlot.SrcLen)]
+                    let flen = fBytes.Length
                     cpakSha256UpdateStr ctx kTbl w "src:"
                     cpakSha256UpdateStr ctx kTbl w relsFinal.[i]
                     cpakSha256UpdateStr ctx kTbl w ":"
@@ -346,8 +346,8 @@ let wsGitRevParse (repoDir: string) (revSpec: string) : string =
         let rSt : int array = Array.zeroCreate 64
         let buf = readFileBytes tmpOut rSt
         let _ = c_unlink tmpOut
-        if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || rSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then ""
-        else hostTrimStr (sliceStr buf 0 rSt.[(stSlotIdx StateSlot.SrcLen)])
+        if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || buf.Length <= 0 then ""
+        else hostTrimStr (sliceStr buf 0 buf.Length)
 
 let wsIsRemoteGitUrl (u: string) : bool =
     strStartsWith u "http://" || strStartsWith u "https://" || strStartsWith u "ssh://" || strStartsWith u "git@" || strStartsWith u "file://"
@@ -536,8 +536,8 @@ let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) 
     if hostFileExists pinMarker then
         let mSt : int array = Array.zeroCreate 64
         let mBuf = readFileBytes pinMarker mSt
-        if mSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && mSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
-            let pinVer = cpakTrimSpaces (bufToString mBuf mSt.[(stSlotIdx StateSlot.SrcLen)])
+        if mSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && mBuf.Length > 0 then
+            let pinVer = cpakTrimSpaces (bufToString mBuf mBuf.Length)
             if pinVer.Length > 0 then
                 let cDir = joinNormPath regRoot (String.concat2 depName (String.concat2 "-" pinVer))
                 let fp = hostFindFidprojInDir cDir
@@ -564,7 +564,7 @@ let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) 
             let iSt : int array = Array.zeroCreate 64
             let iBuf = readFileBytes idxFile iSt
             let _ = c_unlink idxFile
-            if iSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || iSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then
+            if iSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || iBuf.Length <= 0 then
                 Console.ewriteln (String.concat2 "CCS8603 [RegistryFetchError]: empty package index for " depName)
                 st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 ""
@@ -572,7 +572,7 @@ let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) 
                 let jNodes = jsonNodeSoaCreate 8192
                 let jTp : int array = Array.zeroCreate 32768
                 let jMeta : int array = Array.zeroCreate 16
-                let root = jsonParseBytes iBuf iSt.[(stSlotIdx StateSlot.SrcLen)] jNodes jTp jMeta
+                let root = jsonParseBytes iBuf iBuf.Length jNodes jTp jMeta
                 let versArr = if root >= 0 then jsonProp jNodes jTp root "versions" else -1
                 let vCnt = if versArr >= 0 then jsonCount jNodes versArr else 0
                 let mutable bestVerStr = ""
@@ -634,14 +634,14 @@ let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) 
                             let dBuf = readFileBytes dossFile dSt
                             let _ = c_unlink cpakFile
                             let _ = c_unlink dossFile
-                            let dossStr = if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && dSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then bufToString dBuf dSt.[(stSlotIdx StateSlot.SrcLen)] else ""
-                            match cpakVerifyPublishBundle depName bestVerStr aBuf aSt.[(stSlotIdx StateSlot.SrcLen)] bestSha dossStr with
+                            let dossStr = if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && dBuf.Length > 0 then bufToString dBuf dBuf.Length else ""
+                            match cpakVerifyPublishBundle depName bestVerStr aBuf aBuf.Length bestSha dossStr with
                             | Error reason ->
                                 Console.ewriteln (String.concat2 "CCS8604 [RegistryAdmissionFailed]: " reason)
                                 st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                                 ""
                             | Ok rep ->
-                                if not (wsExtractCpak1ToDir aBuf aSt.[(stSlotIdx StateSlot.SrcLen)] destDir) then
+                                if not (wsExtractCpak1ToDir aBuf aBuf.Length destDir) then
                                     Console.ewriteln (String.concat2 "CCS8604 [RegistryExtractError]: failed to extract CPAK1 archive for " depName)
                                     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                                     ""

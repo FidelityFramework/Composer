@@ -12,7 +12,8 @@ open PHG.PhgFswStores
 /// Stage 4 read-only NPU emitter (`Has_no_heap` strictly `Eager`) consuming `BackendEmitCtx`.
 /// @spec-rule: rule.severity.error-is-not-accepted@0004
 /// @spec-diag: CLEF7020@0201
-let emitNpuFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitNpuFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
+    outputBufferReset out
     // BUG-085: Fail closed instead of silently emitting a hardcoded 64-element copy stub and exiting 0.
     let _ = src
     let _ = sym
@@ -23,5 +24,5 @@ let emitNpuFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (sym: SymStore
         Console.ewriteln "error[CCS8030] [TargetUnsupported]: --target npu (MLIR-AIE) function-body codegen is not yet implemented; use --check-only to validate NPU axis pins"
     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
 
-let emitNpuFile (src: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitNpuFile (src: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     emitNpuFileWithCtx (backendEmitCtxEmpty true) src sym st out
