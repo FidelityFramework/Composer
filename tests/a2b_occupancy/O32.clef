@@ -1,0 +1,12 @@
+/// @spec-test: rule.index.required@0062
+module Strides
+
+let lastActive (data: int array) (row: int) : int =
+    require (row >= 0 && row < 288230376151711744 && (row + 1) * 8 <= data.Length)
+    data.[row * 8 + 7]
+
+let lastPayload (data: int array) (row: int) : int =
+    require (row >= 0 && row < 384307168202282325 && (row + 1) * 6 <= data.Length)
+    data.[row * 6 + 5]
+
+let main () : int = 0

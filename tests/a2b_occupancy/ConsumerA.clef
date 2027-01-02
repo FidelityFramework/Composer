@@ -1,0 +1,3 @@
+module Consumer
+let first (x: int) : int = Prefix.inc x
+let second (x: int) : int = first x

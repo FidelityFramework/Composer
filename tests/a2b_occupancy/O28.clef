@@ -1,0 +1,13 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Stack = { Count: int array; Value: int array }
+    invariant (Count.Length = 1)
+
+let truncate (s: Stack) (i: int) : unit =
+    if 0 <= i && i < s.Count.[0] && s.Count.[0] <= s.Value.Length then
+        let alias = s.Count
+        alias.[0] <- 0
+        prove (i < s.Count.[0])
+
+let main () : int = 0

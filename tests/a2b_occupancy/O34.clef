@@ -1,0 +1,12 @@
+/// @spec-test: rule.index.required@0062
+module Padding
+
+let getRow (data: int array) (used: int) (row: int) : int =
+    require (0 <= row && row < used && used <= data.Length - 4)
+    data.[row]
+
+let padding (data: int array) : int =
+    require (data.Length = 8)
+    getRow data 4 4
+
+let main () : int = 0

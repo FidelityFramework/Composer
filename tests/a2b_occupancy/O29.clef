@@ -1,0 +1,14 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Rows = { Used: int; Value: int array }
+    invariant (0 <= Used && Used <= Value.Length)
+
+type Owner = { mutable Current: Rows }
+
+let replace (owner: Owner) (change: Owner -> unit) (i: int) : unit =
+    if 0 <= i && i < owner.Current.Used then
+        change owner
+        prove (i < owner.Current.Value.Length)
+
+let main () : int = 0

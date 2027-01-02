@@ -1,0 +1,13 @@
+module CacheStanding
+
+let step (i: int) : int =
+    require (i >= 0 && i <= 100)
+    ensure fun r -> r > i
+    i + 1
+
+let checkedIndex (data: int array) (used: int) (i: int) : int =
+    require (0 <= i && i < used && used <= data.Length)
+    data.[i]
+
+[<EntryPoint>]
+let main (_argv: string array) : int = step 0

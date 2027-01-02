@@ -1,0 +1,55 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Loc = { mutable Used: int; mutable Floor: int; Name: int array; Value: int array }
+    invariant (Name.Length = 3 && Name.Length = Value.Length)
+
+type Scope : struct = { Used: int; Floor: int }
+
+let save (s: Loc) : Scope =
+    { Used = s.Used; Floor = s.Floor }
+
+let restore (s: Loc) (scope: Scope) : unit =
+    s.Floor <- scope.Floor
+    s.Used <- scope.Used
+
+let push (s: Loc) (name: int) (value: int) : bool =
+    let i = s.Used
+    if i < 0 || i >= s.Name.Length then false
+    else
+        s.Name.[i] <- name
+        s.Value.[i] <- value
+        s.Used <- i + 1
+        true
+
+let lookup (s: Loc) (name: int) : int =
+    require (0 <= s.Floor && s.Floor <= s.Used && s.Used <= s.Name.Length)
+    let used = s.Used
+    let floor = s.Floor
+    let mutable result = -1
+    let mutable i = used - 1
+    while i >= floor && result < 0 do
+        if s.Name.[i] = name then result <- s.Value.[i]
+        i <- i - 1
+    result
+
+let main () : int =
+    let s : Loc = { Used = 0; Floor = 0; Name = Array.zeroCreate 3; Value = Array.zeroCreate 3 }
+    let root = save s
+    if not (push s 1 11) then 1
+    else
+        let outer = save s
+        s.Floor <- s.Used
+        if s.Floor <> 1 || s.Used <> 1 || lookup s 1 <> -1 || not (push s 1 22) then 2
+        else
+            let inner = save s
+            if not (push s 1 33) || s.Floor <> 1 || s.Used <> 3 || lookup s 1 <> 33 || push s 2 44 then 3
+            else
+                restore s inner
+                if s.Used <> 2 || s.Floor <> 1 || lookup s 1 <> 22 then 4
+                else
+                    restore s outer
+                    if s.Used <> 1 || s.Floor <> 0 || lookup s 1 <> 11 then 5
+                    else
+                        restore s root
+                        if s.Used <> 0 || s.Floor <> 0 || lookup s 1 <> -1 then 6 else 0

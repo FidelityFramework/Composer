@@ -1,0 +1,31 @@
+[package]
+name = "Suffix"
+version = "0.7.0.4"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+PHG = { path = "../../../PHG/src/PHG/PHG.fidproj" }
+Clef.Arena = { path = "../../../clef/src/Clef.Arena/Clef.Arena.fidproj" }
+Data = { path = "../../../Data/clef/Data.fidproj" }
+Clef.Compiler.Service = { path = "../../../clef/src/Clef.Compiler.Service/Clef.Compiler.Service.fidproj" }
+ClefPak.Core = { path = "../../../ClefPak/packages/ClefPak.Core/ClefPak.Core.fidproj" }
+Composer.Hosting = { path = "../../src/Composer.Hosting/Composer.Hosting.fidproj" }
+Clef.LSP = { path = "../../../clef/src/Clef.LSP/Clef.LSP.fidproj" }
+
+Clef.Interactive = { path = "../../../clef/src/Clef.Interactive/Clef.Interactive.fidproj" }
+
+[build]
+output_kind = "executable"
+sources = [
+    "../../src/Core/WorkspaceRegistry.clef",
+    "../../src/Core/Lockfile.clef",
+    "../../src/Core/SourceLoader.clef",
+    "../../src/Core/IncrementalCache.clef",
+    "../../src/Core/CompilationOrchestrator.clef",
+    "Suffix.clef"
+]

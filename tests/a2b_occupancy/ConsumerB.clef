@@ -1,0 +1,2 @@
+module Consumer
+let other (x: int) : int = x

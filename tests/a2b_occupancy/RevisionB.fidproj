@@ -1,0 +1,13 @@
+[package]
+name = "RevisionB"
+version = "0.7.0.4"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[build]
+output_kind = "library"
+sources = ["Prefix.clef", "ConsumerB.clef"]

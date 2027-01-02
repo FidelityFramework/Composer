@@ -1,0 +1,15 @@
+/// @spec-test: rule.index.required@0062
+module Fixture
+
+type Stack = { mutable Used: int; Value: int array }
+    invariant (Value.Length = 2)
+
+let reuse (s: Stack) : unit =
+    if s.Used = 2 && s.Value.[1] = 11 then
+        s.Used <- 1
+        let index = s.Used
+        s.Value.[index] <- 22
+        s.Used <- index + 1
+        prove (s.Value.[1] = 11)
+
+let main () : int = 0

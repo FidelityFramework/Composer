@@ -149,6 +149,15 @@ let sequence () : bool =
               not (pkShadowVerifyProject ast ex hdr obs cts form false ledger stats)
         if not ok then Console.writeln "FAIL detached"
         cb.SourceFacts.[ci] <- source
+        // O39. Rebind only the owner, then only the receiver storage generation.
+        ast.Owner.[1] <- 5
+        ok <- ok && not (pkShadowVerifyProject ast ex hdr obs cts form false ledger stats)
+        ast.Owner.[1] <- 4
+        let recvDef = ast.Definition.[2]
+        ast.Definition.[2] <- nodeIndex (recvDef.Idx ^^^ 1)
+        ok <- ok && not (pkShadowVerifyProject ast ex hdr obs cts form false ledger stats)
+        ast.Definition.[2] <- recvDef
+        if not ok then Console.writeln "FAIL O39 receiver, owner or generation"
         let original = ast.Definition.[3]
         ast.Definition.[3] <- nodeIndex (original.Idx ^^^ 1)
         ok <- ok && not (pkShadowVerifyProject ast ex hdr obs cts form false ledger stats)
@@ -161,7 +170,10 @@ let sequence () : bool =
             ok <- certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED
             ledger.SitePremPool.[off + premise] <- value
             premise <- premise + 1
-        if not ok then Console.writeln "FAIL premises"
+        // O40. Drop each end independently, retaining the original proof.
+        ok <- ok && certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool (off + 1) (CSEQ_INDEX_FACTS - 1) = CERT_VERDICT_REJECTED
+        ok <- ok && certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off (CSEQ_INDEX_FACTS - 1) = CERT_VERDICT_REJECTED
+        if not ok then Console.writeln "FAIL O40 premises"
         cb.CertFlags.[ci] <- flags16 CSEQ_READ_OVER_WRITE_SAME
         ok <- ok && certVerifyBoundOne cb cb.Scratch ci 0 2 h g ledger.SitePremPool off CSEQ_INDEX_FACTS = CERT_VERDICT_REJECTED
         cb.CertFlags.[ci] <- flags16 CSEQ_SYMBOLIC_SIZED

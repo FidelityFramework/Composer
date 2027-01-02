@@ -1,0 +1,137 @@
+module Suffix
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.LSP.Server
+open Composer.Core.CompilationOrchestrator
+open Composer.Core.SourceLoader
+
+let freshCheck (path: string) (sym: SymStore) (tok: TokenSoA) (ast: AstSoA) : bool =
+    let filePaths : string array = Array.zeroCreate 2
+    let fileSpans = fileSpanSoaCreate 2
+    let st : int array = Array.zeroCreate 64
+    let source = loadSingleOrFidprojWithMap path filePaths fileSpans st
+    let pool = ccPoolStoreCreate ()
+    let fresh =
+        runFrontendPipeline source st fileSpans 2 pool
+            { InPath = path
+              CorePreludeLimit = 0
+              CacheDir = ""
+              CacheBase = ""
+              CacheDirOverride = ""
+              CompilerHash = 0
+              UseSmtFlag = 0
+              CapMode = 1
+              ContractMode = 2
+              UseFileLexCache = false
+              NoCache = true
+              TargetIsNoHeap = false
+              TargetIsFpga = false
+              Entry = EntryMode.Unspecified
+              TargetPlat = 0
+              EmergencySkipProofs = false
+              UseProofCache = false
+              RunSmtGate = false
+              AuditProofs = false
+              AuditAstMutations = false
+              VerifyFreeze = false
+              VerifyForm = false
+              ShadowKernel = false
+              DumpForm = false
+              EmitDossier = false
+              StrictCi = false
+              ReportOpen = false
+              FoldMask = 255
+              ShowTimings = false
+              TraceSaturation = false
+              ComputeStats = false
+              ShardIdx = 0
+              ShardCnt = 1
+              ShardOutPath = ""
+              VerifyShardPath = ""
+              ShardHandles = Array.zeroCreate 0
+              ShardPaths = Array.zeroCreate 0
+              TrustedRt = Array.zeroCreate 2
+              ExportBarePath = ""
+              ExportModName = ""
+              FilePaths = filePaths
+              Defines = [ "FIDELITY"; "COMPILED" ]
+              DefCnt = 2
+              KnownDefines = [ "FIDELITY"; "COMPILED" ]
+              KnownCnt = 2 }
+    ccPoolStoreRelease pool
+    st.[stSlotIdx StateSlot.ErrCnt] = 0 && fresh.Sym.Core.Fn.Used.[0] = sym.Core.Fn.Used.[0] &&
+    fresh.Tok.Count.[0] = tok.Count.[0] && astDeclCount fresh.Ast = astDeclCount ast
+
+/// @spec-test: rule.saturation.revision@0239, rule.interactive.one-native-pipeline@0209
+let revisions (a: string) (b: string) : int =
+    let extent = 1024
+    let tok = tokenSoaCreate (extent * 2)
+    let ast = astSoaCreate 2048
+    let ex : int array = Array.zeroCreate (extent * 4)
+    let stk = scratchStackCreate 1024
+    let sym = symStoreCreate 0
+    let strBuf : int array = Array.zeroCreate 4096
+    let st : int array = Array.zeroCreate 64
+    let phgHdr : int array = Array.zeroCreate 32
+    let phgNodes = phgNodesSoaCreate 2048
+    let phgObs = phgObsSoaCreate 1024
+    let phgCts = phgCtsSoaCreate 1024
+    let ccPool = ccPoolStoreCreate ()
+    let fEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
+    let relEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
+    let fMeta : int array = Array.zeroCreate FMETA_LEN
+    let modFEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
+    let modRelEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
+    let modFMeta : int array = Array.zeroCreate FMETA_LEN
+    let fnCacheKeys : int array = Array.zeroCreate 1
+    let fnCacheMeta = incCacheMetaSoaCreate ()
+    let fnCacheObs = incCacheObsBufCreate ()
+    let fnCacheCts = incCacheCtsSoaCreate ()
+    let fnCacheHdr : int array = Array.zeroCreate 8
+    let pq = lspPendingQueueCreate ()
+    let tokCache = lspTokCacheSoaCreate 2
+    let tokCacheMeta : int array = Array.zeroCreate 5
+    let prefixSnap = lspPrefixSnapCreate ()
+    let fileSpans = fileSpanSoaCreate 2
+    let paths : string array = Array.zeroCreate 2
+    tokCacheMeta.[0] <- -1
+    tokCacheMeta.[2] <- 0
+    tokCacheMeta.[3] <- 2
+    // Mark input drained so that the actual server polls the queued edit
+    // deterministically at the first post-parse cancellation point.
+    pq.Meta.[3] <- 1
+    pq.Meta.[5] <- 1
+    let analyze (path: string) (superseded: int) : bool =
+        let source = loadSingleOrFidprojWithMap path paths fileSpans st
+        tokCacheMeta.[4] <- fileSpans.Start.[1].Pos
+        pq.Meta.[4] <- superseded
+        fileSpans.Used.[0] = 2 && lspAnalyzeWorkBuf false pq source fileSpans.ByteCount.[0] fileSpans tok ast ex stk sym strBuf st phgHdr phgNodes phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr tokCache tokCacheMeta prefixSnap
+    if not (analyze a 0) || not (freshCheck a sym tok ast) || prefixSnap.Meta.[0] <> 1 || st.[stSlotIdx StateSlot.ErrCnt] <> 0 then 1
+    else
+        let tokens = tok.Count.[0]
+        let nodes = astStatedCount ast
+        let operands = astStatedExCount ast
+        let fns = sym.Core.Fn.Used.[0]
+        let same () : bool =
+            prefixSnap.Meta.[0] = 1 && tok.Count.[0] = tokens && astStatedCount ast = nodes && astStatedExCount ast = operands &&
+            sym.Core.Fn.Used.[0] = fns && prefixSnap.SymSnap.Core.Fn.Used.[0] < fns && st.[stSlotIdx StateSlot.ErrCnt] = 0
+        if not (analyze b 0) || not (freshCheck b sym tok ast) || tok.Count.[0] >= tokens || astStatedCount ast >= nodes || sym.Core.Fn.Used.[0] >= fns then 2
+        elif not (analyze a 0) || not (same ()) then 3
+        else
+            Console.writeln "O36"
+            if analyze b 1 || prefixSnap.Meta.[0] <> 0 || tokCacheMeta.[0] <> -1 then 4
+            elif astCurAstCnt ast st <= prefixSnap.Meta.[6] || astCurAstCnt ast st >= nodes || astCurExCnt ast st <= prefixSnap.Meta.[7] then 5
+            elif not (analyze a 0) || not (same ()) || not (freshCheck a sym tok ast) then 6
+            else
+                Console.writeln "O37"
+                0
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length <> 2 then 7 else revisions argv.[0] argv.[1]

@@ -1,0 +1,2 @@
+module Prefix
+let inc (x: int) : int = x + 1
