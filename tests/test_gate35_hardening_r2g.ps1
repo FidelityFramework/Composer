@@ -132,8 +132,8 @@ try {
     if ((-not $purityHits -or $purityHits.Count -eq 0) -and
         (-not $capHits -or $capHits.Count -eq 0) -and
         (-not $staleVerHits -or $staleVerHits.Count -eq 0) -and
-        $verOut -eq "clef 0.7.0.4 (pure-Clef native toolchain, zero-.NET)") {
-        Pass "G35-2/ZERO-CAPS PHG purity (0 hits), ZERO legacy caps across all 4 repos (0 hits), & 0.7.0.4 version coherence"
+        $verOut -eq "clef 0.7.0.5 (pure-Clef native toolchain, zero-.NET)") {
+        Pass "G35-2/ZERO-CAPS PHG purity (0 hits), ZERO legacy caps across all 4 repos (0 hits), & 0.7.0.5 version coherence"
     } else {
         Fail "G35-2/ZERO-CAPS" "purity=$(if ($purityHits) {$purityHits.Count} else {0}) caps=$(if ($capHits) {$capHits.Count} else {0}) staleVer=$(if ($staleVerHits) {$staleVerHits.Count} else {0}) ver='$verOut'"
     }
