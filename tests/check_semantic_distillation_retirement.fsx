@@ -126,7 +126,7 @@ let syntaxInput = rx @"\b(?:AstSoA|VarKind\s*\.\s*ConstLit|parseIntVal|NodeKind\
 let sourceColumn = rx @"\.\s*(?:F\d+|Kind|Aux)\b(?!\s*\.\s*Length)|\b(?:sdOperands|SdOperands|astAllocWorkRow|toNodeKind|toVarKind|NodeKind|CallKind\s*\.\s*(?:FnIndirect|FnLambda))\b"
 let decoderInventory =
     [ "Contracts/AlgebraAndDivisor.clef", "D5A8C0B5FAD96FBC0794F60DB1E9F91A75770010EA2BC0E3ACC8B9CF0B66D3BC"
-      "Contracts/AnfUnfold.clef", "70677EE8F197888B1D688F7D3CEE1FB4015F835FEA32AB26872C0E3213751F9E"
+      "Contracts/AnfUnfold.clef", "E27DD1B61A3B13970B2D5AB63C7FE31401BDEDE5A81D98AD053F0E417936F3AC"
       "Contracts/BoundsModeShift.clef", "8791A90242D7E6018D17418BF5380D26F2638511A3714033BA6347653C7A6FE7"
       "Contracts/DContContractVerifier.clef", "D94BC9F5EEF1649162BD619DA6A890180BAC37099BD89705C93E572922428D60"
       "Contracts/DefinednessAndEnsures.clef", "364EC56724FCF78EB97065C162766239CA52EC23C9DD356630780F2C514AC27F"

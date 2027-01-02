@@ -17,8 +17,8 @@ let run file args =
 
 let prop (name:string) (item:JsonElement) = item.GetProperty name
 let number name item = (prop name item).GetInt32()
-let check id =
-    let label = sprintf "O%02d" id
+let check id suffix =
+    let label = sprintf "O%02d%s" id suffix
     let path = Path.Combine(__SOURCE_DIRECTORY__, "a2b_occupancy", label + ".clef")
     let native = List.contains id [7;8;9;10;17;20]
     let common = ["compile"; path; "--no-cache"; "--jobs"; "1"; "--cache-dir";work.FullName]
@@ -60,7 +60,7 @@ let check id =
             require (result = 0) (sprintf "native exit %d" result)
             "native"
         else
-            let wanted = if id <= 3 then 24 elif id = 4 then 12 elif id = 5 then 2 else 3
+            let wanted = if id <= 3 && suffix = "" then 24 elif id <= 4 then 12 elif id = 5 then 2 else 3
             require (total = wanted && pending = 0) (sprintf "ArrBounds total=%d pending=%d" total pending)
             sprintf "%d/%d" total total
 
@@ -68,7 +68,9 @@ let mutable passed = 0
 try
     for id in 1..20 do
         try
-            let result = check id
+            let result = check id ""
+            // A preceding declaration changes token and node indices. Exercise the alias alone too.
+            let result = if id = 3 then result + " isolated " + check id "_isolated" else result
             printfn "PASS O%02d %s" id result
             passed <- passed + 1
         with ex -> printfn "FAIL O%02d %s" id ex.Message
