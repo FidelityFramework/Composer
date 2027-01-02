@@ -83,6 +83,8 @@ let main (_argv: string array) : int =
     let sym = symStoreCreate 0
     let st : int array = Array.zeroCreate 64
     let mutable good = liveLocalScopes () && liveScratchStack ()
+    report (ExChecked.run ()) "O51"
+    report (ExOther.liveExFailures ()) "O52"
     let mutable i = 0
     while i < 257 do
         if reserveFnSlot (i + 5) 3 sym st <> i then good <- false
@@ -127,6 +129,7 @@ let main (_argv: string array) : int =
     report (reserveExSpan arena cells 1 1 = -1 && not (publishExSpan arena cells 4 1 1) && astCurExCnt arena st = 4 && cells.[0] = 49) "O22"
     let restored = restoreExPrefix arena 1
     report (restored && reserveExSpan arena cells (-1) 1 = -1 && reserveExSpan arena cells 9223372036854775807 2 = -1 && astCurExCnt arena st = 1 && cells.[1] = 12) "O23"
+    pushLocalEx sym st 0 1 17 18 19 20
     phgFreezeStated tok files true arena cells sym st
     let suffix = reserveExSpan arena cells 1 2
     if suffix = 1 then
@@ -151,6 +154,40 @@ let main (_argv: string array) : int =
     files.Used.[0] <- 0
     report (stable && spans && tokens && suffix = 1 && bytes && constants && modules && phgVerifyFreezeDigest tok files arena cells sym st digest) "O24"
     report (not (restoreExPrefix arena 0) && astCurExCnt arena st = 3) "O25"
+    let mutable detected = phgVerifyFreezeDigest tok files arena cells sym st digest
+    arena.Work.[0].State.[AST_WORK_FROZEN_EX_CNT] <- 0
+    if phgVerifyFreezeDigest tok files arena cells sym st digest then detected <- false
+    arena.Work.[0].State.[AST_WORK_FROZEN_EX_CNT] <- 1
+    if not (phgVerifyFreezeDigest tok files arena cells sym st digest) then detected <- false
+    cells.[0] <- 50
+    if phgVerifyFreezeDigest tok files arena cells sym st digest then detected <- false
+    cells.[0] <- 49
+    if not (phgVerifyFreezeDigest tok files arena cells sym st digest) then detected <- false
+    sym.Core.Loc.Used <- 0
+    if phgVerifyFreezeDigest tok files arena cells sym st digest then detected <- false
+    sym.Core.Loc.Used <- 1
+    if not (phgVerifyFreezeDigest tok files arena cells sym st digest) then detected <- false
+    sym.Core.Loc.Floor <- 1
+    if phgVerifyFreezeDigest tok files arena cells sym st digest then detected <- false
+    sym.Core.Loc.Floor <- 0
+    if not (phgVerifyFreezeDigest tok files arena cells sym st digest) then detected <- false
+    sym.Aux.InRef.Used <- 1
+    if phgVerifyFreezeDigest tok files arena cells sym st digest then detected <- false
+    sym.Aux.InRef.Used <- 0
+    if not (phgVerifyFreezeDigest tok files arena cells sym st digest) then detected <- false
+    sym.Ext.TSub.Used <- 1
+    if phgVerifyFreezeDigest tok files arena cells sym st digest then detected <- false
+    sym.Ext.TSub.Used <- 0
+    if not (phgVerifyFreezeDigest tok files arena cells sym st digest) then detected <- false
+    sym.Actors.Bodies.Used.[0] <- 1
+    if phgVerifyFreezeDigest tok files arena cells sym st digest then detected <- false
+    sym.Actors.Bodies.Used.[0] <- 0
+    if not (phgVerifyFreezeDigest tok files arena cells sym st digest) then detected <- false
+    report detected "O53"
+    let stale = reserveExSpan arena cells 1 1
+    if stale = 3 then cells.[3] <- 17
+    let intervening = publishExSpan arena cells stale 1 1
+    report (intervening && not (publishExSpan arena cells stale 1 1) && astCurExCnt arena st = 4 && cells.[3] = 17) "O55"
     symEnsureTSubCap sym 1
     let source : int array = Array.create 1 84
     pushTypeSub 0 1 11 sym st

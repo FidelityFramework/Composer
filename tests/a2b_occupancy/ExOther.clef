@@ -1,0 +1,85 @@
+module ExOther
+
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open Clef.Arena.SyntaxKinds
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.ClosedSet.ClosedSetAbbrevs
+open Clef.Compiler.Service.Baker.CeElaborator
+open Clef.Compiler.Service.Verification.Contracts.AnfUnfold
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.index.required@0062
+let cloneSpan (capacity: int) : bool =
+    require (2 <= capacity && capacity <= 4)
+    let ast = astSoaCreate 16
+    let ex : int array = Array.zeroCreate capacity
+    let st : int array = Array.zeroCreate 64
+    let leaf = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+    let innerAt = appendEx1 ast ex st leaf
+    let inner = allocAst ast st (int NodeKind.Tuple) innerAt 1 0 0 0
+    let outerAt = appendEx1 ast ex st inner
+    let outer = allocAst ast st (int NodeKind.Block) outerAt 1 0 0 0
+    let copy = tcCloneAstSubtree outer ast ex st 0
+    let preserved = ex.[0] = leaf && ex.[1] = inner && ast.F1.[outer].Idx = outerAt && ast.F1.[inner].Idx = innerAt
+    if capacity = 4 then
+        preserved && st.[stSlotIdx StateSlot.ErrCnt] = 0 && astCurExCnt ast st = 4 && exFrontier ast = 4 &&
+        copy = 3 && ast.F1.[copy].Idx = 2 && ex.[2] = 4 && ast.F1.[4].Idx = 3 && ex.[3] = 5
+    else
+        preserved && st.[stSlotIdx StateSlot.ErrCnt] = 1 && st.[stSlotIdx StateSlot.ParseErrCode] = int DiagKind.CsResourceBudget &&
+        astCurExCnt ast st = 2 && exFrontier ast = 2 && copy = 3 && ast.Kind.[copy] = NodeKind.ParseErr && astCurAstCnt ast st = 4
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.index.required@0062
+let substSpan (capacity: int) : bool =
+    require (1 <= capacity && capacity <= 2)
+    let ast = astSoaCreate 8
+    let ex : int array = Array.zeroCreate capacity
+    let st : int array = Array.zeroCreate 64
+    let empty : int array = Array.zeroCreate 0
+    let tok = tokenSoaCreate 1
+    let leaf = allocAst ast st (int NodeKind.TyWild) 0 0 0 0 0
+    let first = appendEx1 ast ex st leaf
+    let parent = allocAst ast st (int NodeKind.TyTup) first 1 0 0 0
+    let result = csSubstTypeAst parent empty empty empty 0 empty tok ast ex st 0
+    if capacity = 2 then
+        st.[stSlotIdx StateSlot.ErrCnt] = 0 && result = 2 && ast.F1.[result].Idx = 1 && ex.[1] = leaf && astCurExCnt ast st = 2
+    else
+        st.[stSlotIdx StateSlot.ErrCnt] = 1 && st.[stSlotIdx StateSlot.ParseErrCode] = int DiagKind.CsResourceBudget &&
+        astCurExCnt ast st = 1 && exFrontier ast = 1 && ex.[0] = leaf && astCurAstCnt ast st = 2
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.index.required@0062
+let asyncSpan (capacity: int) : bool =
+    require (7 <= capacity && capacity <= 8)
+    let ast = astSoaCreate 8
+    let ex : int array = Array.zeroCreate capacity
+    let st : int array = Array.zeroCreate 64
+    let src : int array = Array.create 1 65
+    let tok = tokenSoaCreate 1
+    let sym = symStoreCreate 0
+    let left = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+    let right = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+    let arms = appendEx4 ast ex st (-1) left (-1) right
+    let body = allocAst ast st (int NodeKind.CeLetBang) (-1) left arms 2 0
+    let result = ceElabAsync body src tok ast ex sym st
+    if capacity = 8 then
+        st.[stSlotIdx StateSlot.ErrCnt] = 0 && ast.Kind.[result] = NodeKind.LetTup && ast.F1.[result].Idx = 4 &&
+        astCurExCnt ast st = 8 && ex.[4] = -1 && ex.[5] = -1 && ex.[6] = left && ex.[7] = right
+    else
+        st.[stSlotIdx StateSlot.ErrCnt] = 1 && st.[stSlotIdx StateSlot.ParseErrCode] = int DiagKind.CsResourceBudget &&
+        ast.Kind.[result] = NodeKind.ParseErr && astCurExCnt ast st = 4 && exFrontier ast = 4 && ex.[1] = left && ex.[3] = right
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.index.required@0062
+let liveExFailures () : bool =
+    let ast = astSoaCreate 4
+    let ex : int array = Array.zeroCreate 2
+    let st : int array = Array.zeroCreate 64
+    let first = reserveExSpan ast ex 2 1
+    let added = appendEx1 ast ex st 42
+    let stale = not (publishExSpan ast ex first 2 1)
+    let rejected = reserveExSpan ast ex 1 2 < 0 && beginExChildren ast ex 1 2 < 0 && not (publishExSpan ast ex (-1) 1 1)
+    let exact = appendEx1 ast ex st 43
+    let budget : int array = Array.create 1 1
+    let anfRejected = ccAnfAllocEx 1 ast ex st budget < 0 && budget.[0] < 0
+    first = 0 && added = 0 && stale && rejected && exact = 1 && ex.[0] = 42 && ex.[1] = 43 &&
+    anfRejected && astCurExCnt ast st = 2 && exFrontier ast = 2 && cloneSpan 4 && cloneSpan 3 && cloneSpan 2 &&
+    substSpan 2 && substSpan 1 && asyncSpan 8 && asyncSpan 7

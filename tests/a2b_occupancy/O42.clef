@@ -1,0 +1,9 @@
+/// @spec-test: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+module ArrayWrites
+
+let hdr (h: int array) : int =
+    require (h.Length = 1)
+    h.[0] <- 1
+    let a = h in (a.[0] <- 2; prove (h.[0] = 2); h.[0])
+
+let main () : int = 0

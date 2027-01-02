@@ -1,0 +1,10 @@
+/// @spec-test: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+module ArrayWrites
+
+let params (a: int array) (b: int array) : unit =
+    require (a.Length = 1 && b.Length = 1)
+    a.[0] <- 1
+    b.[0] <- 2
+    prove (a.[0] = 1)
+
+let main () : int = 0

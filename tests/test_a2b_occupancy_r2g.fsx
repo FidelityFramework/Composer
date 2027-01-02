@@ -32,12 +32,12 @@ let check id suffix =
     let require test message = if not test then failwith message
     require (number "satCount" (prop "proofTables" summary) = 0) "saturation"
     match id with
-    | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 27 | 28 | 29 | 34 ->
+    | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 27 | 28 | 29 | 34 | 41 | 42 | 43 | 44 | 47 | 49 | 50 | 54 | 56 | 58 | 60 | 61 ->
         let code, category =
             match id with
             | 34 -> "CCS8482", "PreconditionRefuted"
             | 27 -> "CCS8482", "ContractRefuted"
-            | 28 | 29 -> "CCS8483", "ContractUnsettled"
+            | 28 | 29 | 41 | 42 | 43 | 44 | 47 | 49 | 50 | 54 | 56 | 58 | 60 | 61 -> "CCS8483", "ContractUnsettled"
             | 14 | 18 -> "CCS8489", "TypeInvariantInvalidTarget"
             | 13 | 16 | 19 -> "CCS8483", "ArrayBoundsUnsettled"
             | 12 -> "CCS8350", "ArrayIndexBounds"
@@ -63,7 +63,7 @@ let check id suffix =
             require (result = 0) (sprintf "native exit %d" result)
             "native"
         else
-            let wanted = if id <= 3 && suffix = "" then 24 elif id <= 4 then 12 elif id = 5 || id = 32 then 2 else 3
+            let wanted = if id <= 3 && suffix = "" then 24 elif id <= 4 then 12 elif id = 5 || id = 32 then 2 elif id >= 41 && id <> 59 then 4 else 3
             require (total = wanted && pending = 0) (sprintf "ArrBounds total=%d pending=%d" total pending)
             sprintf "%d/%d" total total
 
@@ -162,7 +162,7 @@ let test id =
     | 39 | 40 ->
         if not (replay.Value.Contains "PASS Replay 44/44") then failwith "certificate replay incomplete"
         "replay"
-    | 21 | 22 | 23 | 24 | 25 | 30 | 31 | 32 | 33 | 34 | 35 ->
+    | 21 | 22 | 23 | 24 | 25 | 30 | 31 | 32 | 33 | 34 | 35 | 51 | 52 | 53 | 55 ->
         let results = live.Value
         if not (results.Contains(sprintf "O%d" id)) then failwith "native assertion"
         if id = 32 || id = 34 then "native + " + check id "" else "native"
@@ -172,12 +172,12 @@ let test id =
 
 let mutable passed = 0
 try
-    for id in 1..40 do
+    for id in 1..61 do
         try
             printfn "PASS O%02d %s" id (test id)
             passed <- passed + 1
         with ex -> printfn "FAIL O%02d %s" id ex.Message
 finally
     work.Delete(true)
-printfn "A2b occupancy %d/40" passed
-if passed <> 40 then exit 1
+printfn "A2b occupancy %d/61" passed
+if passed <> 61 then exit 1

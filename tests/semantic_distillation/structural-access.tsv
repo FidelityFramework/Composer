@@ -139,14 +139,11 @@ EnvAndState	ccConstPatHasVal	declaration	elifast.Kind.[patN]<>NodeKind.PatOrthen
 EnvAndState	ccConstPatHasVal	declaration	matchtoNodeKind((intast.Kind.[patN]))with
 EnvAndState	ccConstPatHasVal	declaration	matchtoNodeKind((intast.Kind.[po]))with
 EnvAndState	ccDropByrefArgTarget	storage	lettgtN=ifargN>=0&&argN<ast.Kind.Length&&(intast.Kind.[argN])=(intNodeKind.Unary)&&ast.F1.[argN].Idx=(intTokenKind.Amp)thenast.F2.[argN].IdxelseargN
-EnvAndState	ccEgStoreArrayWrite	storage	if(intast.Kind.[arrN])<>(intNodeKind.Var)||arrEgH=0then
 EnvAndState	ccFlattenConstPat	declaration	elifast.Kind.[patN]<>NodeKind.PatOrthen
 EnvAndState	ccFlattenConstPat	declaration	matchtoNodeKind((intast.Kind.[patN]))with
 EnvAndState	ccFlattenConstPat	declaration	matchtoNodeKind((intast.Kind.[po]))with
 EnvAndState	ccFnBodyNode	declaration	elif(intast.Kind.[dn])=(intNodeKind.Lambda)then
 EnvAndState	ccHarvestWarmLetWidth	declaration	ifsn>=0&&sn<ast.Kind.Length&&ast.Kind.[sn]=NodeKind.Letthen
-EnvAndState	ccHavocAssigned	storage	ifskW<0||wArrEgH=0||(intast.Kind.[arrN])<>(intNodeKind.Var)||not(feSetArrEgIdfEnvwArrEgHskW)then
-EnvAndState	ccHavocAssigned	storage	ifskW<0||wArrEgH=0||(intast.Kind.[ast.F1.[o].Idx])<>(intNodeKind.Var)||not(feSetArrEgIdfEnvwArrEgHskW)then
 EnvAndState	ccHavocAssigned	storage	letrk=(intast.Kind.[rhsN])
 EnvAndState	ccHavocAssigned	storage	lettgtN=ifrawArg0>=0&&(intast.Kind.[rawArg0])=(intNodeKind.Unary)&&ast.F1.[rawArg0].Idx=(intTokenKind.Amp)thenast.F2.[rawArg0].IdxelserawArg0
 EnvAndState	ccHavocAssigned	storage	matchtoNodeKind((intast.Kind.[o]))with
@@ -282,7 +279,6 @@ ExprAndPredChecker	ccMatchBinderBounds	declaration	ifkey<>0&&pat>=0&&ast.Kind.[p
 ExprAndPredChecker	ccMatchGuardValue	control	whileremaining>0&&site>=0&&site<ast.Kind.Length&&ast.Kind.[site]=NodeKind.Blockdo
 ExprAndPredChecker	ccSeedZeroReads	storage	ifparent>=0&&ast.Kind.[parent]=NodeKind.Index&&ast.F1.[parent].Idx=sitethen
 ExprAndPredChecker	ccSeedZeroReads	storage	whilesite>=0&&site<ast.Kind.Length&&ast.Definition.[site].Idx=decl+1&&ast.Kind.[site]=NodeKind.Vardo
-ExprAndPredChecker	ccSimdInvalidateDst	storage	ifskW<0||wArrEgH=0||dstN<0||dstN>=ast.Kind.Length||(intast.Kind.[dstN])<>(intNodeKind.Var)||not(feSetArrEgIdfEnvwArrEgHskW)then
 KernelCore	pkBodyExprNode	control	elif(intast.Kind.[bodyN])=(intNodeKind.Block)then
 KernelCore	pkBodyExprNode	control	letsk=(intast.Kind.[ex.[bStart+i]])
 KernelCore	pkExtractDecreases	control	if(intast.Kind.[sn])=(intNodeKind.Decreases)thendecN<-sn

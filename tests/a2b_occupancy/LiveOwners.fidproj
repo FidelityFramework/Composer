@@ -16,4 +16,4 @@ Clef.Compiler.Service = { path = "../../../clef/src/Clef.Compiler.Service/Clef.C
 
 [build]
 output_kind = "executable"
-sources = ["LiveOwners.clef"]
+sources = ["ExChecked.clef", "ExOther.clef", "LiveOwners.clef"]

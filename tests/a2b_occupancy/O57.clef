@@ -1,0 +1,10 @@
+/// @spec-test: rule.saturation.dependencies@0239, rule.mutable-storage.reads-same-value@0040
+module ArrayWrites
+
+let symbolic (h: int array) (i: int) (j: int) (x: int) (y: int) : unit =
+    require (0 <= i && i < h.Length && 0 <= j && j < h.Length && i <> j)
+    h.[i] <- x
+    h.[j] <- y
+    prove (h.[i] = x && h.[j] = y)
+
+let main () : int = 0

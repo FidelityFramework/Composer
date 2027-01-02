@@ -1,0 +1,172 @@
+module ExChecked
+
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgPhysicalStores
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+
+let rejected (sym: SymStore) (st: int array) : bool =
+    st.[stSlotIdx StateSlot.ErrCnt] > 0 && sym.Ext.Diag.Used > 0 && sym.Ext.Diag.CodeId.[0] = int DiagKind.CsResourceBudget
+
+/// @spec-test: rule.saturation.dependencies@0239
+let specialization (sym: SymStore) (fits: bool) : bool =
+    symStoreReset sym
+    let st : int array = Array.zeroCreate 64
+    let tok = tokenSoaCreate 4
+    let src : int array = Array.create 4 65
+    let buf : int array = Array.zeroCreate 4
+    let ast = astSoaCreate 32
+    let ex : int array = Array.create (if fits then 2 else 1) 93
+    let pn = allocAst ast st (int NodeKind.Param) (-1) (-1) 0 0 0
+    let ps = appendEx1 ast ex st pn
+    let body = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+    let dn = allocAst ast st (int NodeKind.DeclFn) 0 ps 1 (-1) body
+    let fi = reserveFnSlot 0 1 sym st
+    sym.Core.Fn.DeclNode.[fi] <- dn
+    sym.Core.Fn.ParamStart.[fi] <- ps
+    sym.Core.Fn.ParamCnt.[fi] <- 1
+    sym.Core.Fn.Flags.[fi] <- int FnFlag.GenericTmpl
+    let result = checkExpr (-1000 - fi) 0 src tok ast ex sym buf st
+    if fits then
+        result = 1 && sym.Ext.MonoFn.Used = 1 && sym.Core.Fn.ParamStart.[result] = 1 && ex.Length > 1 && ex.[1] <> pn && ast.Kind.[ex.[1]] = NodeKind.Param && st.[stSlotIdx StateSlot.ErrCnt] = 0
+    else
+        result = -1 && rejected sym st && sym.Core.Fn.Used.[0] = 1 && sym.Ext.MonoFn.Used = 0 && exFrontier ast = 1 && ex.[0] = pn
+
+/// @spec-test: rule.active-pattern.single-case@0141, rule.saturation.dependencies@0239
+let activeTuple (sym: SymStore) (nested: bool) (fits: bool) : bool =
+    symStoreReset sym
+    let st : int array = Array.zeroCreate 64
+    st.[stSlotIdx StateSlot.CurFn] <- -1
+    let tok = tokenSoaCreate 4
+    pushTok tok st (int TokenKind.Ident) 0 1 0 1
+    let src : int array = Array.create 4 65
+    let buf : int array = Array.zeroCreate 4
+    let ast = astSoaCreate 32
+    let count = if nested then 5 else 4
+    let capacity = count + (if fits then 3 else 2)
+    let ex : int array = Array.create (max 0 capacity) 93
+    let pn = allocAst ast st (int NodeKind.Param) (-1) (-1) 0 0 0
+    ast.Ty.[pn] <- nodeIndex (int PrimType.Int)
+    let cases = appendEx2 ast ex st 0 pn
+    let fi = reserveFnSlot 0 1 sym st
+    let dn = allocAst ast st (int NodeKind.DeclFn) 0 1 1 (-1) (-1)
+    sym.Core.Fn.DeclNode.[fi] <- dn
+    sym.Core.Fn.ParamStart.[fi] <- 1
+    sym.Core.Fn.ParamCnt.[fi] <- 1
+    sym.Core.Fn.RetTy.[fi] <- internTupType sym st 2 (int PrimType.Int) (int PrimType.Int) 0 0
+    insertFnHash src sym fi 0 0 1
+    let _ = registerActivePat fi cases 1 0 (-1) (-1) sym
+    let wild = allocAst ast st (int NodeKind.PatWild) 0 0 0 0 0
+    let fields = appendEx2 ast ex st wild wild
+    let pat =
+        if nested then
+            let tup = allocAst ast st (int NodeKind.PatTup) fields 2 0 0 0
+            let ps = appendEx1 ast ex st tup
+            allocAst ast st (int NodeKind.PatActive) 0 ps 1 0 0
+        else allocAst ast st (int NodeKind.PatCtor) 0 fields 2 0 0
+    let rhs = allocAst ast st (int NodeKind.Int) (-1) 0 0 0 0
+    let n = allocAst ast st (int NodeKind.LetTup) pat 0 rhs (-1) 1
+    let _ = checkExpr n (int PrimType.Unknown) src tok ast ex sym buf st
+    if fits then
+        ast.F1.[n].Idx = count + 1 && ast.F2.[n].Idx = 2 && exFrontier ast = ex.Length && st.[stSlotIdx StateSlot.ErrCnt] = 0
+    else
+        rejected sym st && ast.F1.[n].Idx = pat && ast.F2.[n].Idx = 0 && ast.F3.[n].Idx = rhs && ast.F5.[n] = 1 && ex.Length > 0 && ex.[ex.Length - 1] = 93
+
+/// @spec-test: rule.saturation.dependencies@0239
+let memberCall (sym: SymStore) (generic: bool) (fits: bool) : bool =
+    symStoreReset sym
+    let st : int array = Array.zeroCreate 64
+    let tok = tokenSoaCreate 4
+    pushTok tok st (int TokenKind.Ident) 0 1 0 1
+    pushTok tok st (int TokenKind.Ident) 1 1 1 0
+    let src : int array = Array.create 4 65
+    src.[0] <- 120
+    let buf : int array = Array.zeroCreate 4
+    let ast = astSoaCreate 32
+    let ex : int array = Array.create (if fits then (if generic then 7 else 5) else 4) 93
+    let owner = internTupType sym st 2 (int PrimType.Int) (int PrimType.Int) 0 0
+    pushLocalToken tok sym st 0 owner 0
+    let lhs = allocAst ast st (int NodeKind.Var) 0 0 0 0 0
+    let field = allocAst ast st (int NodeKind.Field) lhs 1 0 0 0
+    let param = allocAst ast st (int NodeKind.Param) (-1) (-1) 0 0 0
+    ast.Ty.[param] <- nodeIndex (int PrimType.Int)
+    let ps = appendEx2 ast ex st param param
+    let body = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+    let dn = allocAst ast st (int NodeKind.DeclFn) 1 ps 2 (-1) body
+    ast.Ty.[dn] <- nodeIndex (-(owner + 1))
+    let fi = reserveFnSlot 1 1 sym st
+    sym.Core.Fn.DeclNode.[fi] <- dn
+    sym.Core.Fn.ParamStart.[fi] <- ps
+    sym.Core.Fn.ParamCnt.[fi] <- 2
+    sym.Core.Fn.RetTy.[fi] <- int PrimType.Unit
+    sym.Core.Fn.Flags.[fi] <- (int FnFlag.TypeMember) ||| (if generic then int FnFlag.GenericTmpl else 0)
+    sym.Core.Fn.Aux.[fi] <- 0
+    let arg = allocAst ast st (int NodeKind.Int) (-1) 0 0 0 0
+    let args = appendEx1 ast ex st arg
+    let n = allocAst ast st (int NodeKind.Call) field args 1 0 0
+    let _ = checkExpr n (int PrimType.Unknown) src tok ast ex sym buf st
+    if fits then
+        st.[stSlotIdx StateSlot.ErrCnt] = 0 && ast.F2.[n].Idx = 3 && ast.F3.[n].Idx = 2 && ex.Length > 4 && ex.[3] = lhs && ex.[4] = arg && ast.Ty.[arg].Idx = int PrimType.Int
+    else
+        rejected sym st && exFrontier ast = 3 && ast.F1.[n].Idx = field && ast.F2.[n].Idx = args && ast.F3.[n].Idx = 1 && sym.Ext.MonoFn.Used = 0
+
+/// The witness specialization consumes two parameter cells and one block cell
+/// between the law's capacity preflight and its remaining parameter reservation.
+/// @spec-test: rule.saturation.dependencies@0239
+let carriedLaw (sym: SymStore) (fits: bool) : bool =
+    symStoreReset sym
+    let st : int array = Array.zeroCreate 64
+    st.[stSlotIdx StateSlot.CurMod] <- -1
+    let tok = tokenSoaCreate 4
+    pushTok tok st (int TokenKind.Ident) 0 1 0 1
+    pushTok tok st (int TokenKind.Ident) 1 3 1 0
+    let src : int array = Array.create 4 119
+    src.[1] <- 105
+    src.[2] <- 110
+    src.[3] <- 116
+    let buf : int array = Array.zeroCreate 4
+    let ast = astSoaCreate 64
+    let ex : int array = Array.create (if fits then 11 else 10) 93
+    let intT = allocAst ast st (int NodeKind.TyNamed) 1 0 0 0 0
+    let types = appendEx2 ast ex st intT intT
+    let fnT = allocAst ast st (int NodeKind.TyFn) types 2 intT 0 0
+    let pn = allocAst ast st (int NodeKind.Param) (-1) intT 0 0 0
+    let wp = appendEx2 ast ex st pn pn
+    let lit = allocAst ast st (int NodeKind.Int) (-1) 0 0 0 0
+    let items = appendEx1 ast ex st lit
+    let block = allocAst ast st (int NodeKind.Block) items 1 0 0 0
+    let wd = allocAst ast st (int NodeKind.DeclFn) 0 wp 2 (-1) block
+    let witness = reserveFnSlot 0 1 sym st
+    sym.Core.Fn.DeclNode.[witness] <- wd
+    sym.Core.Fn.ParamStart.[witness] <- wp
+    sym.Core.Fn.ParamCnt.[witness] <- 2
+    sym.Core.Fn.Flags.[witness] <- int FnFlag.GenericTmpl
+    sym.Core.Fn.Aux.[witness] <- 0
+    insertFnHash src sym witness 0 0 1
+    let f = allocAst ast st (int NodeKind.Param) (-1) fnT 0 0 0
+    let lp = appendEx2 ast ex st f pn
+    let body = allocAst ast st (int NodeKind.Unit) 0 0 0 0 0
+    let lawD = allocAst ast st (int NodeKind.DeclProve) 0 lp 2 (-1) body
+    let law = reserveFnSlot 0 1 sym st
+    sym.Core.Fn.DeclNode.[law] <- lawD
+    let inst = allocAst ast st (int NodeKind.Var) 0 0 1 0 0
+    tcVerifyCarriedLawInst inst law 0 1 0 src tok ast ex sym buf st
+    if fits then
+        st.[stSlotIdx StateSlot.ErrCnt] = 0 && sym.Core.Fn.Used.[0] = 4 && sym.Core.Fn.ParamStart.[3] = 10 && exFrontier ast = 11
+    else
+        rejected sym st && sym.Core.Fn.Used.[0] = 3 && sym.Ext.MonoFn.Used = 1 && exFrontier ast = 10 && sym.Core.Loc.Used = 0 && st.[stSlotIdx StateSlot.CurMod] = -1
+
+let run () : bool =
+    let sym = symStoreCreate 0
+    specialization sym false && specialization sym true &&
+    activeTuple sym false false && activeTuple sym false true &&
+    activeTuple sym true false && activeTuple sym true true &&
+    memberCall sym false false && memberCall sym false true &&
+    memberCall sym true false && memberCall sym true true &&
+    carriedLaw sym false && carriedLaw sym true
